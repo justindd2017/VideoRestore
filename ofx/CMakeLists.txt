@@ -14,3 +14,11 @@ target_compile_definitions(UniversalRestore PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
 target_link_libraries(UniversalRestore PRIVATE winhttp)
 set_target_properties(UniversalRestore PROPERTIES PREFIX "" SUFFIX ".ofx")
 install(TARGETS UniversalRestore RUNTIME DESTINATION UniversalRestore.ofx.bundle/Contents/Win64 LIBRARY DESTINATION UniversalRestore.ofx.bundle/Contents/Win64)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_field_policy test_field_policy.cpp)
+  target_include_directories(test_field_policy PRIVATE "${OFX_SDK}/include")
+  target_compile_features(test_field_policy PRIVATE cxx_std_17)
+  add_test(NAME ofx_field_policy COMMAND test_field_policy)
+endif()

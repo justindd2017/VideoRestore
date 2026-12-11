@@ -3,6 +3,7 @@
 #include <ofxImageEffect.h>
 #include <ofxProperty.h>
 #include <ofxParam.h>
+#include "field_policy.h"
 #include <windows.h>
 #include <winhttp.h>
 #include <algorithm>
@@ -104,10 +105,19 @@ static std::string rangeReason(const SourceRange& r,double t){
 static std::string boundsString(const int* b){
     return std::to_string(b[0])+","+std::to_string(b[1])+","+std::to_string(b[2])+","+std::to_string(b[3]);
 }
-static std::string appendNeighbor(OfxImageClipHandle clip,double time,const int* bounds,std::vector<float>& data){
+static vr::FieldInfo readField(OfxPropertySetHandle props,const char* key){
+    char* value=nullptr;
+    if(!props)return vr::classifyField(kOfxStatFailed,nullptr);
+    auto status=P->propGetString(props,key,0,&value);
+    return vr::classifyField(status,value);
+}
+static std::string appendNeighbor(OfxImageClipHandle clip,double time,const int* bounds,std::vector<float>& data,vr::Field clipField){
+
     Image im;auto status=E->clipGetImage(clip,time,nullptr,&im.h);
     if(status!=kOfxStatOK)return "clipGetImage_status_"+std::to_string(status);
     if(!im.h)return "null_image";
+    auto field=readField(im.h,kOfxImagePropField);
+    if(!vr::progressiveSource(clipField,field.value))return "neighbor_field_"+field.raw;
     int b[4],stride;char *depth=nullptr,*comp=nullptr;void* ptr=nullptr;
     if(P->propGetIntN(im.h,kOfxImagePropBounds,4,b)!=kOfxStatOK)return "bounds_unavailable";
     if(!std::equal(b,b+4,bounds))return "bounds_mismatch_"+boundsString(b);
@@ -119,14 +129,6 @@ static std::string appendNeighbor(OfxImageClipHandle clip,double time,const int*
     size_t offset=data.size();data.resize(offset+size_t(w)*h*4);
     for(int y=0;y<h;y++)std::memcpy(data.data()+offset+size_t(y)*w*4,(char*)ptr+ptrdiff_t(y)*stride,size_t(w)*16);
     return "ok";
-}
-static std::string fieldToken(OfxStatus status,const char* field){
-    if(status!=kOfxStatOK||!field)return "unavailable";
-    if(!std::strcmp(field,kOfxImageFieldNone))return "none";
-    if(!std::strcmp(field,"OfxImageFieldBoth"))return "both";
-    if(!std::strcmp(field,"OfxImageFieldUpper"))return "upper";
-    if(!std::strcmp(field,"OfxImageFieldLower"))return "lower";
-    return "other";
 }
 static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandle in,OfxPropertySetHandle outArgs){
     try {
@@ -186,26 +188,29 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
         if(E->abort(effect))return kOfxStatFailed;
         int cuda=0;if(A->paramGetHandle(ps,"cuda",&ph,nullptr)==kOfxStatOK)A->paramGetValue(ph,&cuda);
         bool temporal=false;std::vector<float> batch;
-        char* field=nullptr;
-        auto fieldStatus=P->propGetString(in,kOfxImageEffectPropFieldToRender,0,&field);
-        std::string fieldName=fieldToken(fieldStatus,field);
+        auto renderField=readField(in,kOfxImageEffectPropFieldToRender);
+        OfxPropertySetHandle clipProps=nullptr;
+        E->clipGetPropertySet(source,&clipProps);
+        auto clipField=readField(clipProps,kOfxImageClipPropFieldOrder);
+        auto imageField=readField(src.h,kOfxImagePropField);
+        std::string fieldReason=vr::temporalFieldReason(renderField.value,clipField.value,imageField.value);
         auto capability=temporalCapability(effect);auto range=sourceRange(source);
         std::string reason=capabilityReason(capability),prev="not_attempted",next="not_attempted";
         if(reason=="ready"){
             if(strength<=0)reason="zero_strength";
-            else if(fieldName!="none")reason=fieldName=="unavailable"?"field_property_unavailable":"field_not_progressive";
+            else if(fieldReason!="ready")reason=fieldReason;
             else if(std::min(w,h)<8)reason="frame_too_small";
             else if(uint64_t(w)*h*16*3>512ull*1024*1024)reason="transport_budget";
             else reason=rangeReason(range,t);
         }
         if(reason=="ready"){
             batch.reserve(packed.size()*3);
-            prev=appendNeighbor(source,t-1,sb,batch);
+            prev=appendNeighbor(source,t-1,sb,batch,clipField.value);
             if(prev!="ok")reason="previous_frame_failed";
             else {
                 batch.insert(batch.end(),packed.begin(),packed.end());
                 if(!E->abort(effect)){
-                    next=appendNeighbor(source,t+1,sb,batch);
+                    next=appendNeighbor(source,t+1,sb,batch,clipField.value);
                     if(next=="ok"){temporal=true;reason="temporal_active";}
                     else reason="next_frame_failed";
                 }
@@ -215,7 +220,10 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
         std::string trace="version=rc5 reason="+reason+
             " enabled="+std::to_string(capability.enabled)+" param_status="+std::to_string(capability.paramStatus)+
             " host_temporal="+std::to_string(capability.hostValue)+" host_status="+std::to_string(capability.hostStatus)+
-            " field="+fieldName+" field_status="+std::to_string(fieldStatus)+
+            " field="+std::string(vr::fieldName(renderField.value))+" field_raw="+renderField.raw+" field_status="+std::to_string(renderField.status)+
+            " clip_field="+clipField.raw+" clip_field_status="+std::to_string(clipField.status)+
+            " image_field="+imageField.raw+" image_field_status="+std::to_string(imageField.status)+
+            " cuda_requested="+std::to_string(cuda)+
             " time="+std::to_string(t)+" requested="+std::to_string(t-1)+","+std::to_string(t+1)+
             " source_range="+(range.valid()?std::to_string(range.lo)+","+std::to_string(range.hi):"unavailable")+
             " range_status="+std::to_string(range.status)+" frames_needed="+framesNeededStatus(effect,t)+
@@ -230,6 +238,6 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
     }catch(...){return kOfxStatFailed;}
 }
 static void setHost(OfxHost* h){host=h;}
-static OfxPlugin plugin={kOfxImageEffectPluginApi,1,"org.localrestore.UniversalRestore",0,4,setHost,entry};
+static OfxPlugin plugin={kOfxImageEffectPluginApi,1,"org.localrestore.UniversalRestore",0,5,setHost,entry};
 extern "C" __declspec(dllexport) int OfxGetNumberOfPlugins(){return 1;}
 extern "C" __declspec(dllexport) OfxPlugin* OfxGetPlugin(int n){return n==0?&plugin:nullptr;}
