@@ -10,8 +10,8 @@ def scratch_candidates(frame,threshold=.12,min_length=24):
     bright=cv2.morphologyEx((delta>threshold).astype(np.uint8),cv2.MORPH_OPEN,kernel)
     dark=cv2.morphologyEx((delta<-threshold).astype(np.uint8),cv2.MORPH_OPEN,kernel)
     return (bright|dark).astype(bool)
-def dust_candidates(frame,threshold=.17,max_area=8):
-    g=gray(frame);d=np.abs(g-cv2.medianBlur(g,3))
+def dust_candidates(frame,threshold=.17,max_area=8,kernel=3):
+    g=gray(frame);d=np.abs(g-cv2.medianBlur(g,kernel))
     n,l,stats,_=cv2.connectedComponentsWithStats((d>threshold).astype(np.uint8),8)
     ids=np.flatnonzero((stats[:,cv2.CC_STAT_AREA]<=max_area)&(np.arange(n)>0))
     return np.isin(l,ids)

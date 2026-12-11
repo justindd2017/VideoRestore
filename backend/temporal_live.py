@@ -31,8 +31,17 @@ def apply_non_dust(frame,plan,strength):
     if not remaining:return frame.copy()
     return repair(frame,{'profile':plan['profile'],'operations':remaining,'unsupported':[]},strength)[0]
 
-def repair_center_report(frames,plan,strength):
+def dust_settings(sensitivity):
+    if not 0<=sensitivity<=1:raise ValueError('Dust sensitivity must be 0..1')
+    # .5 is the original detector. Higher values admit larger, lower-contrast
+    # candidates; consensus and local-context thresholds are never loosened.
+    threshold=.17+(.5-sensitivity)*.16
+    area=max(2,int(round(5+max(0,sensitivity-.5)*38-(max(0,.5-sensitivity)*6))))
+    return threshold,area,5 if sensitivity>.75 else 3
+
+def repair_center_report(frames,plan,strength,sensitivity=.5):
     validate(frames);plan=validate_plan(plan)
+    threshold,area,kernel=dust_settings(sensitivity)
     if len(frames)!=3 or min(frames.shape[1:3])<8 or not 0<=strength<=1:
         raise ValueError('Expected three frames of at least 8x8 and strength 0..1')
     original=frames[1];out=original.copy();mask=np.zeros(original.shape[:2],bool)
@@ -45,9 +54,9 @@ def repair_center_report(frames,plan,strength):
         if cuts(frames)!=[0,3]:
             report['status']='scene_boundary'
         else:
-            masks=[dust_candidates(f,max_area=5) for f in frames]
+            center_mask=dust_candidates(original,threshold=threshold,max_area=area,kernel=kernel)
             valid=valid_pixels(original)
-            candidates=masks[1]&valid
+            candidates=center_mask&valid
             report['candidates']=int(np.count_nonzero(candidates))
             report['status']='no_candidates'
             if candidates.any():
@@ -56,11 +65,12 @@ def repair_center_report(frames,plan,strength):
                     f=frames[j].copy()
                     # Validity travels with the image through interpolation;
                     # require almost entirely valid contributing samples.
-                    f[:,:,3]=(~masks[j] & valid_pixels(f)).astype(np.float32)
+                    neighbor_mask=dust_candidates(f,threshold=threshold,max_area=area,kernel=kernel)
+                    f[:,:,3]=(~neighbor_mask & valid_pixels(f)).astype(np.float32)
                     y,v=align(original,f)
                     good=v & valid_pixels(y)
                     vals.append(y[:,:,:3]);valids.append(good)
-                    contexts.append(local_context(original,y,valid&~masks[1]&good))
+                    contexts.append(local_context(original,y,valid&~center_mask&good))
                 neighbors=candidates&valids[0]&valids[1]
                 agreement=neighbors&(np.max(np.abs(vals[0]-vals[1]),axis=2)<=.06)
                 mask=agreement&contexts[0]&contexts[1]

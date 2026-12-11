@@ -62,7 +62,7 @@ def capabilities(*,refresh=False):
             result.update(device=index,reserve_mib=reserve)
             cp,_=_runtime()
             result.update(_device_info(cp,index))
-            result.update(available=True,reason='cuda_runtime_available',cupy_version=cp.__version__)
+            result.update(available=True,reason='cuda_runtime_available',cupy_version=cp.__version__,temporal_engine='cuda_optional')
         except Exception as exc:
             result['reason']=type(exc).__name__
             result['detail']=str(exc)[:2048]
@@ -110,13 +110,13 @@ def _cuda_pixels(img,plan,strength,cp,nd):
     out[:,:,:3]=cp.asnumpy(original+strength*(rgb-original))
     return out,cp.asnumpy(mask)
 
-def _run_cuda(img,plan,strength):
+def run_bounded_cuda(shape,work,*,temporal=False):
     cp,nd=_runtime()
     index,reserve=_config()
     if not _lock.acquire(blocking=False):
         return None,'gpu_busy'
     try:
-        needed=required_mib(img.shape)
+        needed=temporal_required_mib(shape) if temporal else required_mib(shape)
         with cp.cuda.Device(index):
             free,_=cp.cuda.runtime.memGetInfo()
             if free<(needed+reserve)*1048576:
@@ -125,14 +125,24 @@ def _run_cuda(img,plan,strength):
             pool.set_limit(size=needed*1048576)
             try:
                 with cp.cuda.using_allocator(pool.malloc):
-                    result=_cuda_pixels(img,plan,strength,cp,nd)
+                    result=work(cp,nd)
                     cp.cuda.get_current_stream().synchronize()
                 return result,'cuda'
             finally:
+                if temporal:
+                    cp.fft.config.get_plan_cache().clear()
                 pool.free_all_blocks()
                 cp.get_default_pinned_memory_pool().free_all_blocks()
     finally:
         _lock.release()
+
+def temporal_required_mib(shape):
+    h,w=shape[:2]
+    # Three full frames, FFT scratch, masks, local context and output arrays.
+    return max(512,(int(h)*int(w)*512+1048575)//1048576+512)
+
+def _run_cuda(img,plan,strength):
+    return run_bounded_cuda(img.shape,lambda cp,nd:_cuda_pixels(img,plan,strength,cp,nd))
 
 def dispatch(img,plan,strength,engine='cpu'):
     if engine not in ('cpu','cuda','auto'):raise ValueError('Unknown restoration engine')

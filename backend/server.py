@@ -1,5 +1,5 @@
 """Loopback binary endpoint. Run one worker; no uploads to cloud."""
-import hashlib, json, logging, os, threading
+import hashlib, json, logging, os, threading, time
 from pathlib import Path
 from collections import OrderedDict
 import numpy as np
@@ -14,6 +14,8 @@ app=FastAPI(title='Universal Restore prototype',version='1.1.0rc5')
 MAX_BYTES=256*1024*1024
 CACHE_LIMIT=128*1024*1024
 cache=OrderedDict(); cache_bytes=0; lock=threading.Lock()
+TEMPORAL_CACHE_LIMIT=384*1024*1024
+temporal_cache=OrderedDict(); temporal_cache_bytes=0; temporal_lock=threading.Lock()
 def log_frame_diagnostic(request,route,w,h):
     # This header is optional for older plugins. Strip control characters and
     # bound its size; never log prompt text or pixel data.
@@ -27,7 +29,7 @@ def health():
     build_file=Path(__file__).resolve().parents[1]/'BUILD_ID'
     build=build_file.read_text(encoding='ascii').strip() if build_file.is_file() else None
     return {'status':'ok','protocol':2,'version':'1.1.0-rc.5','build_id':build,
-            'engines':['conservative_cpu','temporal_dust','optional_cuda'],
+            'engines':['conservative_cpu','temporal_dust','optional_cuda','optional_cuda_temporal'],
             'color':'normalized display-referred straight RGBA32F'}
 @app.get('/gpu')
 async def gpu():
@@ -95,15 +97,17 @@ async def frame(request:Request):
 @app.post('/temporal')
 async def temporal_frame(request:Request):
     """Three contiguous full progressive frames: previous, current, next; return current only."""
-    from temporal_live import repair_center_report
-    from starlette.concurrency import run_in_threadpool
+    from temporal_cuda import dispatch_temporal
+    global temporal_cache_bytes
+    start=time.perf_counter()
     try:
         w=int(request.headers['x-width']); h=int(request.headers['x-height']); s=float(request.headers['x-strength'])
         prompt=bytes.fromhex(request.headers['x-prompt-hex']).decode('utf8'); profile=request.headers['x-profile']
         mode=request.headers.get('x-output','image')
         engine=request.headers.get('x-engine','cpu')
         if engine not in ('cpu','cuda','auto'): raise ValueError('Unknown restoration engine')
-        if engine!='cpu': logging.getLogger('uvicorn.error').info('VR engine requested=%s actual=cpu reason=temporal_cpu',engine)
+        sensitivity=float(request.headers.get('x-dust-sensitivity','.5'))
+        if not 0<=sensitivity<=1:raise ValueError('Dust sensitivity must be 0..1')
         expected=w*h*16*3
         if min(w,h)<8 or expected>512*1024*1024 or len(prompt)>4096 or not 0<=s<=1 or mode not in ('image','mask'): raise ValueError('Invalid temporal request')
         log_frame_diagnostic(request,'/temporal',w,h)
@@ -114,10 +118,30 @@ async def temporal_frame(request:Request):
         if len(raw)!=expected: raise ValueError('Wrong temporal frame length')
         plan=approved_plan(prompt,profile)
         if plan['unsupported']: raise ValueError('Unsupported operations: '+', '.join(plan['unsupported']))
-        frames=np.frombuffer(raw,dtype='<f4').reshape(3,h,w,4)
-        out,mask,report=await run_in_threadpool(repair_center_report,frames,plan,s)
+        # Hash actual pixels and all restoration inputs, never timeline time alone.
+        digest=hashlib.sha256(json.dumps([w,h,s,plan,mode,engine,sensitivity],sort_keys=True).encode())
+        digest.update(raw);key=digest.hexdigest()
+        with temporal_lock:
+            entry=temporal_cache.get(key)
+            if entry is not None:temporal_cache.move_to_end(key)
+        hit=entry is not None
+        if hit:
+            result,report=entry
+        else:
+            frames=np.frombuffer(raw,dtype='<f4').reshape(3,h,w,4)
+            out,mask,report=await run_in_threadpool(dispatch_temporal,frames,plan,s,engine,sensitivity)
+            if mode=='mask':
+                out=np.ones_like(out);out[:,:,:3]=mask[:,:,None]
+            result=out.astype('<f4',copy=False).tobytes()
+            # Do not cache transient GPU fallback. A later request can retry CUDA.
+            if len(result)<=TEMPORAL_CACHE_LIMIT and (engine=='cpu' or report['engine']=='cuda'):
+                with temporal_lock:
+                    if key not in temporal_cache:
+                        while temporal_cache and temporal_cache_bytes+len(result)>TEMPORAL_CACHE_LIMIT:
+                            _,(old,_)=temporal_cache.popitem(last=False);temporal_cache_bytes-=len(old)
+                        temporal_cache[key]=(result,report);temporal_cache_bytes+=len(result)
         logging.getLogger('uvicorn.error').info('VR temporal result status=%s candidates=%d valid_neighbors=%d consensus=%d context_rejected=%d accepted=%d',report['status'],report['candidates'],report['valid_neighbors'],report['consensus'],report['context_rejected'],report['accepted'])
-        if mode=='mask':
-            out=np.ones_like(out);out[:,:,:3]=mask[:,:,None]
-        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus','X-Temporal-Status':report['status'],'X-Temporal-Accepted':str(report['accepted']),'X-Engine':'cpu','X-Engine-Reason':'temporal_cpu'})
+        elapsed=round((time.perf_counter()-start)*1000,2)
+        logging.getLogger('uvicorn.error').info('VR temporal engine requested=%s actual=%s reason=%s sensitivity=%.2f cache=%s processing_ms=%.2f request_ms=%.2f estimated_gpu_mib=%d',engine,report['engine'],report['engine_reason'],sensitivity,'hit' if hit else 'miss',0 if hit else report['processing_ms'],elapsed,report['estimated_gpu_mib'])
+        return Response(result,media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus','X-Temporal-Status':report['status'],'X-Temporal-Accepted':str(report['accepted']),'X-Engine':report['engine'],'X-Engine-Reason':report['engine_reason'],'X-Temporal-Cache':'hit' if hit else 'miss','X-Processing-Ms':str(0 if hit else report['processing_ms']),'X-Request-Ms':str(elapsed)})
     except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
