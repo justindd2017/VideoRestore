@@ -4,6 +4,26 @@ on:
     branches: ['main', 'v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Branch to validate (manual run checks out current branch tip)'
+        required: true
+        default: 'v1.0'
+        type: choice
+        options:
+          - 'v1.0'
+          - 'main'
+          - 'v0.2'
+          - 'v0.3'
+          - 'v0.4'
+          - 'v0.5'
+          - 'v0.6'
+          - 'v0.7'
+          - 'v0.8'
+          - 'v0.9'
+          - 'v0.10'
+          - 'v0.11'
+          - 'v0.12'
 permissions:
   contents: read
 jobs:
@@ -16,6 +36,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
+          persist-credentials: false
+      - name: Record checked-out revision
+        run: git rev-parse HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -26,6 +51,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
+          persist-credentials: false
+      - name: Record checked-out revision
+        run: git rev-parse HEAD
       - name: Fetch SDK (development; record actual revision)
         shell: pwsh
         run: |
