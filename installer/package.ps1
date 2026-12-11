@@ -22,8 +22,18 @@ $tempRoot=if($env:RUNNER_TEMP){$env:RUNNER_TEMP}else{[IO.Path]::GetTempPath()}
 $testRoot=Join-Path $tempRoot ('VideoRestore-smoke-'+[Guid]::NewGuid().ToString('N'))
 try {
   # CI smoke-test installation without touching system OFX plugin directory.
+  $partial=Join-Path (Join-Path $testRoot 'versions') $v
+  New-Item -ItemType Directory -Force -Path $partial | Out-Null
+  Set-Content (Join-Path $partial 'interrupted.txt') 'CI simulates interrupted install'
   & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot
-  if ($LASTEXITCODE) {throw 'Install smoke test failed'}
+  $backups=@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$v-incomplete-*")
+  if ($backups.Count -ne 1 -or !(Test-Path (Join-Path $backups[0].FullName 'interrupted.txt'))) {throw 'Interrupted-install preservation test failed'}
+  $venv=Join-Path $partial 'venv\pyvenv.cfg'
+  $stamp=(Get-Item -LiteralPath $venv).LastWriteTimeUtc
+  & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot
+  if ((Get-Item -LiteralPath $venv).LastWriteTimeUtc -ne $stamp) {throw 'Idempotency test failed: venv recreated'}
+  if (@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$v-incomplete-*").Count -ne 1) {throw 'Idempotency test failed: extra backups'}
+  Write-Host 'Interrupted-install recovery and repeat-install skip tests passed.'
 } finally {if(Test-Path -LiteralPath $testRoot){Remove-Item -LiteralPath $testRoot -Recurse -Force}}
 $zip=Join-Path $Output "VideoRestore-$v-Windows-x64.zip"
 if (Test-Path -LiteralPath $zip) {throw 'Output archive already exists'}
