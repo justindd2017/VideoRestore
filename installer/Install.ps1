@@ -54,6 +54,23 @@ if ($sourceLayout -and !$Uninstall -and !$Rollback -and ((Test-Path -LiteralPath
     if ((Get-Content -LiteralPath (Join-Path $temp 'BUILD_ID') -Raw).Trim() -cne $source) {throw 'Development package source revision mismatch'}
     Write-Host "Installing CI-validated development build $source (no release download)."
     & (Join-Path $temp 'Install.ps1') -Root $Root -OfxDestination $OfxDestination -BackendOnly:$BackendOnly
+    $expectedVersion=$version+'-dev.'+$source.Substring(0,12)
+    $pointer=Join-Path $Root 'current.txt'
+    $installedDir=Join-Path (Join-Path $Root 'versions') $expectedVersion
+    if (!(Test-Path -LiteralPath $pointer -PathType Leaf) -or (Get-Content -LiteralPath $pointer -Raw).Trim() -cne $expectedVersion) {
+      throw "Installation did not activate expected development build $expectedVersion."
+    }
+    if (!(Test-Path -LiteralPath (Join-Path $installedDir 'BUILD_ID') -PathType Leaf) -or (Get-Content -LiteralPath (Join-Path $installedDir 'BUILD_ID') -Raw).Trim() -cne $source) {
+      throw 'Installed development build identifier does not match the validated package.'
+    }
+    if (!$BackendOnly) {
+      $installedPlugin=Join-Path $OfxDestination 'UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx'
+      $expectedPlugin=Join-Path $temp 'dist\UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx'
+      if (!(Test-Path -LiteralPath $installedPlugin -PathType Leaf) -or (Get-FileHash -LiteralPath $installedPlugin -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $expectedPlugin -Algorithm SHA256).Hash) {
+        throw 'Active OFX binary does not match the validated development package.'
+      }
+    }
+    Write-Host "Verified active development build $expectedVersion."
     return
   } finally {
     if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Recurse -Force}
@@ -65,7 +82,7 @@ if (!$BackendOnly -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRo
   $command='& '+(Quote-PS $PSCommandPath)+' -Root '+(Quote-PS $Root)+' -OfxDestination '+(Quote-PS $OfxDestination)
   if ($Uninstall) {$command+=' -Uninstall'}
   if ($Rollback) {$command+=' -Rollback'}
-  $command='try { '+$command+'; exit 0 } catch { Write-Error $_; exit 1 }'
+  $command='$ErrorActionPreference=''Stop''; try { '+$command+'; exit 0 } catch { Write-Host $_; exit 1 }'
   $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
   Write-Host 'Requesting administrator permissions for OFX installation.'
   $child=Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Wait -PassThru

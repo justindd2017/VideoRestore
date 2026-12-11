@@ -91,6 +91,7 @@ jobs:
         shell: powershell
         run: |
           ./installer/package.ps1 -BuildId '${{ needs.prepare.outputs.head }}'
+          ./installer/Test-Checkout.ps1 -BuildId '${{ needs.prepare.outputs.head }}'
           Copy-Item sdk-revision.txt release/
       - uses: actions/upload-artifact@v4
         with:

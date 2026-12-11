@@ -1,5 +1,6 @@
 """Loopback binary endpoint. Run one worker; no uploads to cloud."""
 import hashlib, json, logging, os, threading
+from pathlib import Path
 from collections import OrderedDict
 import numpy as np
 from fastapi import FastAPI, Request, HTTPException
@@ -22,7 +23,12 @@ def log_frame_diagnostic(request,route,w,h):
     logging.getLogger('uvicorn.error').info('VR temporal route=%s size=%dx%d %s',route,w,h,detail)
 
 @app.get('/health')
-def health(): return {'status':'ok','protocol':2,'version':'1.1.0-rc.5','engines':['conservative_cpu','temporal_dust'],'color':'normalized display-referred straight RGBA32F'}
+def health():
+    build_file=Path(__file__).resolve().parents[1]/'BUILD_ID'
+    build=build_file.read_text(encoding='ascii').strip() if build_file.is_file() else None
+    return {'status':'ok','protocol':2,'version':'1.1.0-rc.5','build_id':build,
+            'engines':['conservative_cpu','temporal_dust','optional_cuda'],
+            'color':'normalized display-referred straight RGBA32F'}
 @app.get('/gpu')
 async def gpu():
     return await run_in_threadpool(capabilities,refresh=True)
