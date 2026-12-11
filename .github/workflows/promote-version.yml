@@ -1,0 +1,146 @@
+name: Validate and promote one version
+on:
+  workflow_call:
+    inputs:
+      branch:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.candidate.outputs.base }}
+      head: ${{ steps.candidate.outputs.head }}
+      tree: ${{ steps.candidate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare prospective merge without publishing
+        id: candidate
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^(v0\.([2-9]|1[012])|v1\.0)$ ]]
+          git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          base=$(git rev-parse HEAD)
+          head=$(git rev-parse "refs/remotes/origin/$BRANCH")
+          git config user.name "VideoRestore CI"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-ff --no-commit "$head"; then
+            # main owns validation configuration. Only the known v1.0 workflow
+            # conflict may be resolved automatically; all other conflicts stop.
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [[ "$BRANCH" == "v1.0" && "$conflicts" == ".github/workflows/validation.yml" ]]; then
+              git checkout --ours -- .github/workflows/validation.yml
+              git add -- .github/workflows/validation.yml
+            else
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          fi
+          tree=$(git write-tree)
+          printf 'base=%s\nhead=%s\ntree=%s\n' "$base" "$head" "$tree" >> "$GITHUB_OUTPUT"
+          git archive --format=zip --output="$RUNNER_TEMP/candidate.zip" "$tree"
+          echo "Candidate $BRANCH: base=$base head=$head tree=$tree"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ inputs.branch }}
+          path: ${{ runner.temp }}/candidate.zip
+          if-no-files-found: error
+          retention-days: 7
+  python-tests:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ inputs.branch }}
+      - run: python -m zipfile -e candidate.zip .
+      - run: python -m pip install -r backend/requirements.txt pytest httpx
+      - run: python -m compileall -q backend
+      - run: python -m pytest -q tests
+  windows-ofx:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ inputs.branch }}
+      - run: python -m zipfile -e candidate.zip .
+      - name: Fetch OpenFX SDK and record revision
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/AcademySoftwareFoundation/openfx.git sdk
+          if ($LASTEXITCODE) { throw 'SDK clone failed' }
+          git -C sdk rev-parse HEAD
+          if ($LASTEXITCODE) { throw 'SDK revision unavailable' }
+      - name: Compile native plugin
+        shell: pwsh
+        run: ./build_ofx.ps1 -OfxSdk ./sdk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoRestore-OFX-${{ inputs.branch }}
+          path: dist/
+          if-no-files-found: error
+  promote:
+    needs: [prepare, python-tests, windows-ofx]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: Merge the verified tree and delete source branch atomically
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.branch }}
+          EXPECT_BASE: ${{ needs.prepare.outputs.base }}
+          EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
+          EXPECT_TREE: ${{ needs.prepare.outputs.tree }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^(v0\.([2-9]|1[012])|v1\.0)$ ]]
+          git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          [[ "$(git rev-parse HEAD)" == "$EXPECT_BASE" ]]
+          [[ "$(git rev-parse "refs/remotes/origin/$BRANCH")" == "$EXPECT_HEAD" ]]
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-ff --no-commit "$EXPECT_HEAD"; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [[ "$BRANCH" == "v1.0" && "$conflicts" == ".github/workflows/validation.yml" ]]; then
+              git checkout --ours -- .github/workflows/validation.yml
+              git add -- .github/workflows/validation.yml
+            else
+              exit 1
+            fi
+          fi
+          [[ "$(git write-tree)" == "$EXPECT_TREE" ]]
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git -c core.hooksPath=/dev/null commit -m "Merge validated $BRANCH"
+          fi
+          git merge-base --is-ancestor "$EXPECT_BASE" HEAD
+          git merge-base --is-ancestor "$EXPECT_HEAD" HEAD
+          # Leases reject changes since preparation; atomic push means neither
+          # branch deletion nor main update occurs if either ref update fails.
+          git push --atomic --force-with-lease="refs/heads/main:$EXPECT_BASE" --force-with-lease="refs/heads/$BRANCH:$EXPECT_HEAD" origin HEAD:refs/heads/main ":refs/heads/$BRANCH"
+          echo "Validated, merged and deleted $BRANCH" >> "$GITHUB_STEP_SUMMARY"
