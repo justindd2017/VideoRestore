@@ -1,0 +1,32 @@
+param([string]$Output=(Join-Path $PSScriptRoot '..\release'))
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$v=(Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
+if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?$') {throw 'Invalid version'}
+$Output=[IO.Path]::GetFullPath($Output)
+New-Item -ItemType Directory -Force -Path $Output | Out-Null
+$stage=Join-Path $Output "VideoRestore-$v-Windows-x64"
+if (Test-Path -LiteralPath $stage) {throw 'Package staging directory already exists'}
+New-Item -ItemType Directory -Path $stage | Out-Null
+foreach($name in @('backend','presets','dist','VERSION','models.example.json','docs','README.md')){
+  Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage -Recurse
+}
+foreach($name in @('Install.ps1','Install.cmd','Launch.ps1')){
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
+}
+Get-ChildItem -LiteralPath $stage -Filter '__pycache__' -Recurse -Directory | Remove-Item -Recurse -Force
+$wheelhouse=Join-Path $stage 'wheelhouse'
+& python -m pip download --only-binary=:all: -r (Join-Path $root 'backend\requirements.txt') -d $wheelhouse
+if ($LASTEXITCODE) {throw 'Wheelhouse download failed'}
+$testRoot=Join-Path $env:RUNNER_TEMP ('VideoRestore-smoke-'+[Guid]::NewGuid().ToString('N'))
+try {
+  # CI smoke-test installation without touching system OFX plugin directory.
+  & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot
+  if ($LASTEXITCODE) {throw 'Install smoke test failed'}
+} finally {if(Test-Path -LiteralPath $testRoot){Remove-Item -LiteralPath $testRoot -Recurse -Force}}
+$zip=Join-Path $Output "VideoRestore-$v-Windows-x64.zip"
+if (Test-Path -LiteralPath $zip) {throw 'Output archive already exists'}
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+$sum=(Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+Set-Content -LiteralPath "$zip.sha256" -Value "$sum  $([IO.Path]::GetFileName($zip))" -Encoding ascii
+Write-Host "Packaged $zip"

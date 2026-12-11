@@ -126,6 +126,6 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
     }catch(...){return kOfxStatFailed;}
 }
 static void setHost(OfxHost* h){host=h;}
-static OfxPlugin plugin={kOfxImageEffectPluginApi,1,org.localrestore.UniversalRestore",1,1,setHost,entry};
+static OfxPlugin plugin={kOfxImageEffectPluginApi,1,"org.localrestore.UniversalRestore",0,2,setHost,entry};
 extern "C" __declspec(dllexport) int OfxGetNumberOfPlugins(){return 1;}
 extern "C" __declspec(dllexport) OfxPlugin* OfxGetPlugin(int n){return n==0?&plugin:nullptr;}
