@@ -34,6 +34,17 @@ try {
   if ((Get-Item -LiteralPath $venv).LastWriteTimeUtc -ne $stamp) {throw 'Idempotency test failed: venv recreated'}
   if (@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$v-incomplete-*").Count -ne 1) {throw 'Idempotency test failed: extra backups'}
   Write-Host 'Interrupted-install recovery and repeat-install skip tests passed.'
+  # Exercise repository layout: VERSION is in the parent, not installer/.
+  $sourceInstaller=Join-Path $stage 'installer'
+  New-Item -ItemType Directory -Path $sourceInstaller | Out-Null
+  try {
+    Copy-Item -LiteralPath (Join-Path $stage 'Install.ps1') -Destination $sourceInstaller
+    Copy-Item -LiteralPath (Join-Path $stage 'Launch.ps1') -Destination $sourceInstaller
+    & (Join-Path $sourceInstaller 'Install.ps1') -BackendOnly -Root $testRoot
+    if ((Get-Item -LiteralPath $venv).LastWriteTimeUtc -ne $stamp) {throw 'Source-layout retry recreated venv'}
+    Write-Host 'Source-layout installer test passed.'
+  } finally {Remove-Item -LiteralPath $sourceInstaller -Recurse -Force}
+
 } finally {if(Test-Path -LiteralPath $testRoot){Remove-Item -LiteralPath $testRoot -Recurse -Force}}
 $zip=Join-Path $Output "VideoRestore-$v-Windows-x64.zip"
 if (Test-Path -LiteralPath $zip) {throw 'Output archive already exists'}
