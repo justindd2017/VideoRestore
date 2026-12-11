@@ -1,4 +1,4 @@
-param([string]$Output=(Join-Path $PSScriptRoot '..\release'))
+param([string]$Output=(Join-Path $PSScriptRoot '..\release'),[string]$BuildId='')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $v=(Get-Content (Join-Path $root 'VERSION') -Raw).Trim()
@@ -14,6 +14,12 @@ foreach($name in @('backend','presets','dist','VERSION','models.example.json','d
 foreach($name in @('Install.ps1','Install.cmd','Launch.ps1')){
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
 }
+$installedVersion=$v
+if ($BuildId) {
+  if ($BuildId -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {throw 'Invalid build ID'}
+  Set-Content -LiteralPath (Join-Path $stage 'BUILD_ID') -Value $BuildId -Encoding ascii
+  $installedVersion=$v+'-dev.'+$BuildId.Substring(0,12)
+}
 Get-ChildItem -LiteralPath $stage -Filter '__pycache__' -Recurse -Directory | Remove-Item -Recurse -Force
 $wheelhouse=Join-Path $stage 'wheelhouse'
 & python -m pip download --only-binary=:all: -r (Join-Path $root 'backend\requirements.txt') -d $wheelhouse
@@ -22,17 +28,17 @@ $tempRoot=if($env:RUNNER_TEMP){$env:RUNNER_TEMP}else{[IO.Path]::GetTempPath()}
 $testRoot=Join-Path $tempRoot ('VideoRestore-smoke-'+[Guid]::NewGuid().ToString('N'))
 try {
   # CI smoke-test installation without touching system OFX plugin directory.
-  $partial=Join-Path (Join-Path $testRoot 'versions') $v
+  $partial=Join-Path (Join-Path $testRoot 'versions') $installedVersion
   New-Item -ItemType Directory -Force -Path $partial | Out-Null
   Set-Content (Join-Path $partial 'interrupted.txt') 'CI simulates interrupted install'
   & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot
-  $backups=@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$v-incomplete-*")
+  $backups=@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$installedVersion-incomplete-*")
   if ($backups.Count -ne 1 -or !(Test-Path (Join-Path $backups[0].FullName 'interrupted.txt'))) {throw 'Interrupted-install preservation test failed'}
   $venv=Join-Path $partial 'venv\pyvenv.cfg'
   $stamp=(Get-Item -LiteralPath $venv).LastWriteTimeUtc
   & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot
   if ((Get-Item -LiteralPath $venv).LastWriteTimeUtc -ne $stamp) {throw 'Idempotency test failed: venv recreated'}
-  if (@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$v-incomplete-*").Count -ne 1) {throw 'Idempotency test failed: extra backups'}
+  if (@(Get-ChildItem (Join-Path $testRoot 'versions') -Directory -Filter "$installedVersion-incomplete-*").Count -ne 1) {throw 'Idempotency test failed: extra backups'}
   Write-Host 'Interrupted-install recovery and repeat-install skip tests passed.'
   # Exercise repository layout: VERSION is in the parent, not installer/.
   $sourceInstaller=Join-Path $stage 'installer'

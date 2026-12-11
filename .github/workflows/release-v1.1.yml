@@ -1,4 +1,4 @@
-name: VideoRestore 1.1 release candidate
+name: VideoRestore rc5 development build
 on:
   push:
     branches: ['v1.1-rc5']
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: videorestore-v1-1-release
+  group: videorestore-rc5-development
   cancel-in-progress: false
 jobs:
   prepare:
@@ -32,7 +32,8 @@ jobs:
           fi
           git merge-base --is-ancestor "$base" "$head"
           [[ "$(git show "$head:VERSION")" == "1.1.0-rc.5" ]]
-          git archive --format=zip --output="$RUNNER_TEMP/source.zip" "$head"
+          mapfile -t paths < <(git ls-tree --name-only "$head" | grep -vx dev-package)
+          git archive --format=zip --output="$RUNNER_TEMP/source.zip" "$head" "${paths[@]}"
           printf 'base=%s\nhead=%s\n' "$base" "$head" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
@@ -89,7 +90,7 @@ jobs:
       - name: Package and smoke test offline installer
         shell: powershell
         run: |
-          ./installer/package.ps1
+          ./installer/package.ps1 -BuildId '${{ needs.prepare.outputs.head }}'
           Copy-Item sdk-revision.txt release/
       - uses: actions/upload-artifact@v4
         with:
@@ -99,31 +100,8 @@ jobs:
             release/*.sha256
             release/sdk-revision.txt
           if-no-files-found: error
-  promote:
+  publish-branch-build:
     needs: [prepare, python-tests, windows-package]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Promote exactly the validated commit and create version tag
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECT_BASE: ${{ needs.prepare.outputs.base }}
-          EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
-        run: |
-          set -euo pipefail
-          git init --object-format=sha256 .
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          git_remote() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
-          git_remote fetch --no-tags origin refs/heads/main:refs/remotes/origin/main refs/heads/v1.1-rc5:refs/remotes/origin/v1.1-rc5
-          [[ "$(git rev-parse refs/remotes/origin/main)" == "$EXPECT_BASE" ]]
-          [[ "$(git rev-parse refs/remotes/origin/v1.1-rc5)" == "$EXPECT_HEAD" ]]
-          git merge-base --is-ancestor "$EXPECT_BASE" "$EXPECT_HEAD"
-          git tag v1.1.0-rc.5 "$EXPECT_HEAD"
-          git_remote push --atomic --force-with-lease="refs/heads/main:$EXPECT_BASE" --force-with-lease="refs/heads/v1.1-rc5:$EXPECT_HEAD" origin "$EXPECT_HEAD:refs/heads/main" ":refs/heads/v1.1-rc5" refs/tags/v1.1.0-rc.5
-  prerelease:
-    needs: [prepare, promote, windows-package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -131,14 +109,26 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: VideoRestore-1.1.0-rc.5-Windows-x64
-          path: package
-      - name: Verify package checksum and publish prerelease
+          path: ${{ runner.temp }}/package
+      - name: Commit the validated installer to rc5 only
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
         run: |
           set -euo pipefail
-          cd package
-          sha256sum -c VideoRestore-1.1.0-rc.5-Windows-x64.zip.sha256
-          gh release create v1.1.0-rc.5 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "VideoRestore 1.1.0-rc.5" --notes "CI-validated Windows integration candidate. Automatically checks and installs Python 3.12 x64 when missing. Extract ZIP, verify SHA-256, close Resolve, run Install.cmd and start Launch.ps1. Interrupted installations are preserved and completed installs are skipped. Source-checkout installer downloads before elevation using curl with bounded retries and TLS 1.2 PowerShell fallback, and verifies the release checksum. Native OFX temporal dust access is experimental. This update adds detailed temporal fallback diagnostics and plain-text backend logs. Resolve/Fusion host, A4500 GPU, and third-party model tests remain outstanding. Source commit: $EXPECT_HEAD." VideoRestore-1.1.0-rc.5-Windows-x64.zip VideoRestore-1.1.0-rc.5-Windows-x64.zip.sha256 sdk-revision.txt
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git_remote() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+          git_remote fetch --no-tags origin refs/heads/v1.1-rc5:refs/remotes/origin/v1.1-rc5
+          [[ "$(git rev-parse refs/remotes/origin/v1.1-rc5)" == "$EXPECT_HEAD" ]]
+          git checkout -b v1.1-rc5 "$EXPECT_HEAD"
+          mkdir -p dev-package
+          cp "$RUNNER_TEMP/package/"*.zip "$RUNNER_TEMP/package/"*.sha256 "$RUNNER_TEMP/package/sdk-revision.txt" dev-package/
+          (cd dev-package && sha256sum -c VideoRestore-1.1.0-rc.5-Windows-x64.zip.sha256)
+          test "$(stat -c%s dev-package/VideoRestore-1.1.0-rc.5-Windows-x64.zip)" -lt 100000000
+          printf '%s\n' "$EXPECT_HEAD" > dev-package/SOURCE_COMMIT
+          git ls-tree "$EXPECT_HEAD" | grep -v $'\tdev-package$' > dev-package/SOURCE_TREE
+          git add -f dev-package
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "CI: validated rc5 development package for ${EXPECT_HEAD:0:12} [skip ci]"
+          git_remote push origin HEAD:refs/heads/v1.1-rc5

@@ -20,73 +20,41 @@ $version=(Get-Content -LiteralPath (Join-Path $package 'VERSION') -Raw).Trim()
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?$') {throw 'Invalid package version'}
 $nativeBinary=Join-Path $package 'dist\UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx'
 $localWheelhouse=Join-Path $package 'wheelhouse'
-function Get-ReleaseFile([string]$Uri,[string]$Destination) {
-  $curl=Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  $errors=New-Object 'System.Collections.Generic.List[string]'
-  if ($curl) {
-    for ($attempt=1;$attempt -le 3;$attempt++) {
-      if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
-      Write-Host "Downloading $([IO.Path]::GetFileName($Destination)) with curl.exe (attempt $attempt of 3)"
-      $code=-1
-      try {
-        $saved=$ErrorActionPreference
-        $ErrorActionPreference='Continue'
-        & $curl.Source --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 600 --output $Destination -- $Uri
-        $code=$LASTEXITCODE
-      } catch {$errors.Add("curl: $($_.Exception.Message)")}
-      finally {$ErrorActionPreference=$saved}
-      if ($code -eq 0 -and (Test-Path -LiteralPath $Destination -PathType Leaf) -and (Get-Item -LiteralPath $Destination).Length -gt 0) {return}
-      $errors.Add("curl exit $code")
-      if ($attempt -lt 3) {Start-Sleep -Seconds (2*$attempt)}
+# Development builds arrive via git pull, never via a GitHub release.
+# CI commits the validated ZIP, checksum and source-tree manifest into dev-package/.
+if ($sourceLayout -and !$Uninstall -and !$Rollback -and ((Test-Path -LiteralPath (Join-Path $package '.git')) -or !(Test-Path -LiteralPath $nativeBinary -PathType Leaf) -or !(Test-Path -LiteralPath $localWheelhouse -PathType Container))) {
+  $assets=Join-Path $package 'dev-package'
+  $asset="VideoRestore-$version-Windows-x64.zip"
+  $zip=Join-Path $assets $asset
+  $sumFile="$zip.sha256"
+  $sourceFile=Join-Path $assets 'SOURCE_COMMIT'
+  $treeFile=Join-Path $assets 'SOURCE_TREE'
+  foreach ($required in @($zip,$sumFile,$sourceFile,$treeFile)) {
+    if (!(Test-Path -LiteralPath $required -PathType Leaf)) {
+      throw 'The matching development build is not present. Check the branch CI result and git pull after its build commit is published.'
     }
   }
-  # Windows PowerShell 5.1 may default to older TLS settings. Enable TLS 1.2
-  # for the fallback without disabling certificate validation.
-  $oldProtocol=[Net.ServicePointManager]::SecurityProtocol
-  try {
-    [Net.ServicePointManager]::SecurityProtocol=$oldProtocol -bor [Net.SecurityProtocolType]::Tls12
-    for ($attempt=1;$attempt -le 3;$attempt++) {
-      if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
-      Write-Host "Downloading $([IO.Path]::GetFileName($Destination)) with PowerShell (attempt $attempt of 3)"
-      try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec 600 -ErrorAction Stop
-        if ((Test-Path -LiteralPath $Destination -PathType Leaf) -and (Get-Item -LiteralPath $Destination).Length -gt 0) {return}
-        $errors.Add('PowerShell returned an empty file')
-      } catch {$errors.Add("PowerShell: $($_.Exception.Message)")}
-      if ($attempt -lt 3) {Start-Sleep -Seconds (2*$attempt)}
-    }
-  } finally {[Net.ServicePointManager]::SecurityProtocol=$oldProtocol}
-  if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
-  throw "Download failed for $Uri : $($errors -join '; ')"
-}
-# Rollback/uninstall operate on the installed files; do not download anything.
-if ($sourceLayout -and !$Uninstall -and !$Rollback -and (!(Test-Path -LiteralPath $nativeBinary -PathType Leaf) -or !(Test-Path -LiteralPath $localWheelhouse -PathType Container))) {
-  if ($BackendOnly) {throw 'Source-layout CI requires a locally staged binary and wheelhouse.'}
-  $asset="VideoRestore-$version-Windows-x64.zip"
-  $url="https://github.com/justindd2017/VideoRestore/releases/download/v$version/$asset"
-  $temp=Join-Path ([IO.Path]::GetTempPath()) ('VideoRestore-release-'+[Guid]::NewGuid().ToString('N'))
+  $source=(Get-Content -LiteralPath $sourceFile -Raw).Trim()
+  if ($source -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {throw 'Invalid development source commit'}
+  $actualTree=@(& git -C $package ls-tree HEAD)
+  if ($LASTEXITCODE -ne 0) {throw 'Cannot read Git checkout source tree'}
+  $actualTree=($actualTree | Where-Object {$_ -notmatch '\tdev-package$'}) -join ([string][char]10)
+  $expectedTree=(Get-Content -LiteralPath $treeFile -Raw).TrimEnd([char[]]@([char]13,[char]10))
+  if ($actualTree -cne ($expectedTree.Replace(([string][char]13+[char]10),[string][char]10))) {throw 'Development package is stale for this source revision. CI must build the current source before installation.'}
+  & git -C $package diff --quiet HEAD -- . ':(exclude)dev-package'
+  if ($LASTEXITCODE -ne 0) {throw 'Tracked source files differ from the CI-validated checkout; commit your changes or restore them before installation.'}
+  $parts=(Get-Content -LiteralPath $sumFile -Raw).Trim() -split '\s+',2
+  if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[0-9a-fA-F]{64}$' -or $parts[1] -cne $asset) {throw 'Invalid development package checksum file'}
+  if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $parts[0]) {throw 'Development package checksum mismatch'}
+  $temp=Join-Path ([IO.Path]::GetTempPath()) ('VideoRestore-dev-'+[Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $temp | Out-Null
   try {
-    Write-Host "Source checkout detected. Downloading the compiled release v$version."
-    $zip=Join-Path $temp $asset
-    $sumFile="$zip.sha256"
-    Get-ReleaseFile "$url.sha256" $sumFile
-    $line=(Get-Content -LiteralPath $sumFile -Raw).Trim()
-    $parts=$line -split '\s+',2
-    if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[0-9a-fA-F]{64}$' -or $parts[1] -cne $asset) {throw 'Invalid release checksum file.'}
-    Get-ReleaseFile $url $zip
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $parts[0]) {throw 'Release package checksum mismatch; refusing installation.'}
-    $extracted=Join-Path $temp 'package'
-    Expand-Archive -LiteralPath $zip -DestinationPath $extracted
-    foreach ($required in @('VERSION','Install.ps1','Launch.ps1','wheelhouse','dist\UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx')) {
-      if (!(Test-Path -LiteralPath (Join-Path $extracted $required))) {throw "Downloaded release is incomplete: $required"}
-    }
-    if ((Get-Content -LiteralPath (Join-Path $extracted 'VERSION') -Raw).Trim() -cne $version) {throw 'Downloaded release version does not match source checkout.'}
-    Write-Host 'Release checksum verified. Continuing with packaged installer.'
-    & (Join-Path $extracted 'Install.ps1') -Root $Root -OfxDestination $OfxDestination
+    Expand-Archive -LiteralPath $zip -DestinationPath $temp
+    if ((Get-Content -LiteralPath (Join-Path $temp 'VERSION') -Raw).Trim() -cne $version) {throw 'Development package version mismatch'}
+    if ((Get-Content -LiteralPath (Join-Path $temp 'BUILD_ID') -Raw).Trim() -cne $source) {throw 'Development package source revision mismatch'}
+    Write-Host "Installing CI-validated development build $source (no release download)."
+    & (Join-Path $temp 'Install.ps1') -Root $Root -OfxDestination $OfxDestination -BackendOnly:$BackendOnly
     return
-  } catch {
-    throw "Unable to install compiled release v$version from source checkout: $($_.Exception.Message). Confirm the exact release is published and internet access is available, or download and extract its Windows x64 ZIP."
   } finally {
     if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Recurse -Force}
   }
@@ -104,6 +72,13 @@ if (!$BackendOnly -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRo
   if ($child.ExitCode -ne 0) {throw "Elevated installer exited with code $($child.ExitCode)."}
   return
 }
+$buildId=$null
+$buildFile=Join-Path $package 'BUILD_ID'
+if (Test-Path -LiteralPath $buildFile -PathType Leaf) {
+  $buildId=(Get-Content -LiteralPath $buildFile -Raw).Trim()
+  if ($buildId -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {throw 'Invalid development build identifier'}
+  $version=$version+'-dev.'+$buildId.Substring(0,12)
+}
 $Root=[IO.Path]::GetFullPath($Root)
 $versions=Join-Path $Root 'versions'
 $current=Join-Path $Root 'current.txt'
@@ -111,7 +86,7 @@ $previous=Join-Path $Root 'previous.txt'
 function Read-Pointer($Path) {
   if (!(Test-Path -LiteralPath $Path)) {return $null}
   $v=(Get-Content -LiteralPath $Path -Raw).Trim()
-  if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?$') {throw 'Invalid installed version pointer'}
+  if ($v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?(?:-dev\.[0-9a-f]{12})?$') {throw 'Invalid installed version pointer'}
   return $v
 }
 function Test-Python([string]$exe,[string[]]$prefix=@()) {
@@ -248,6 +223,7 @@ $packagePlugin=Join-Path $package $relativePlugin
 $installedPlugin=Join-Path $OfxDestination 'UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx'
 $versionFile=Join-Path $dir 'VERSION'
 $packageMatches=(Test-SameFile $versionFile (Join-Path $package 'VERSION')) -and (Test-SameFile (Join-Path $dir $relativePlugin) $packagePlugin) -and (Test-SameFile (Join-Path $dir 'backend\server.py') (Join-Path $package 'backend\server.py'))
+if ($buildId) {$packageMatches=$packageMatches -and (Test-SameFile (Join-Path $dir 'BUILD_ID') $buildFile)}
 if ($packageMatches -and (Test-InstalledBackend $dir)) {
   Write-Host "VideoRestore $version backend is already installed; skipping Python and dependency installation."
   if (!(Test-SameFile (Join-Path $Root 'Launch.ps1') $launcherScript)) {
@@ -282,6 +258,7 @@ try {
   foreach ($name in @('backend','presets','dist','VERSION','models.example.json','docs','README.md')) {
     Copy-Item -LiteralPath (Join-Path $package $name) -Destination $dir -Recurse
   }
+  if ($buildId) {Copy-Item -LiteralPath $buildFile -Destination $dir}
   & $python -m venv (Join-Path $dir 'venv')
   if ($LASTEXITCODE) {throw 'Virtual environment creation failed'}
   $exe=Join-Path $dir 'venv\Scripts\python.exe'

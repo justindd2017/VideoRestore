@@ -1,7 +1,13 @@
+param([string]$Root)
 $ErrorActionPreference='Stop'
-$version=(Get-Content (Join-Path $PSScriptRoot 'current.txt') -Raw).Trim()
-if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?$') {throw 'Invalid version pointer'}
-$dir=Join-Path (Join-Path $PSScriptRoot 'versions') $version
+if (!$Root) {
+  if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'current.txt')) {$Root=$PSScriptRoot}
+  else {$Root=Join-Path $env:ProgramData 'VideoRestore'}
+}
+$version=(Get-Content (Join-Path $Root 'current.txt') -Raw).Trim()
+if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?(?:-dev\.[0-9a-f]{12})?$') {throw 'Invalid version pointer'}
+$dir=Join-Path (Join-Path $Root 'versions') $version
+Write-Host "Launching VideoRestore $version"
 $python=Join-Path $dir 'venv\Scripts\python.exe'
 $cache=Join-Path $env:LOCALAPPDATA 'VideoRestore'
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
