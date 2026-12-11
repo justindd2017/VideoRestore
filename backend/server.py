@@ -6,6 +6,8 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import Response
 from restore import rule_plan, repair, validate_plan
 from planning import approved_plan, create_draft, approve, profiles
+from gpu_restore import capabilities, dispatch
+from starlette.concurrency import run_in_threadpool
 
 app=FastAPI(title='Universal Restore prototype',version='1.1.0rc5')
 MAX_BYTES=256*1024*1024
@@ -21,6 +23,9 @@ def log_frame_diagnostic(request,route,w,h):
 
 @app.get('/health')
 def health(): return {'status':'ok','protocol':2,'version':'1.1.0-rc.5','engines':['conservative_cpu','temporal_dust'],'color':'normalized display-referred straight RGBA32F'}
+@app.get('/gpu')
+async def gpu():
+    return await run_in_threadpool(capabilities,refresh=True)
 @app.post('/plan')
 async def plan(request:Request):
     p=await request.json()
@@ -44,6 +49,8 @@ async def frame(request:Request):
         w=int(request.headers['x-width']); h=int(request.headers['x-height']); s=float(request.headers['x-strength'])
         prompt=bytes.fromhex(request.headers['x-prompt-hex']).decode('utf-8'); profile=request.headers['x-profile']
         mode=request.headers.get('x-output','image'); allow_partial=request.headers.get('x-allow-partial','0')=='1'
+        engine=request.headers.get('x-engine','cpu')
+        if engine not in ('cpu','cuda','auto'): raise ValueError('Unknown restoration engine')
         if mode not in ('image','mask'): raise ValueError('Unknown output mode')
         if w<=0 or h<=0 or w*h*16>MAX_BYTES or len(prompt)>4096: raise ValueError('Invalid dimensions or prompt length')
         log_frame_diagnostic(request,'/frame',w,h)
@@ -54,23 +61,29 @@ async def frame(request:Request):
         if len(raw)!=w*h*16: raise ValueError('Wrong frame length')
         plan=approved_plan(prompt,profile)
         if plan['unsupported'] and not allow_partial: raise ValueError('Unsupported operations: '+', '.join(plan['unsupported']))
-        key=hashlib.sha256(json.dumps([w,h,s,plan,mode],sort_keys=True).encode()+raw).hexdigest()
-        with lock:
-            result=cache.get(key)
-            if result is not None: cache.move_to_end(key)
+        # Only explicit CPU requests use the existing cache. Never cache a
+        # temporary CUDA fallback and accidentally suppress future GPU attempts.
+        key=hashlib.sha256(json.dumps([w,h,s,plan,mode],sort_keys=True).encode()+raw).hexdigest() if engine=='cpu' else None
+        result=None;actual='cpu';reason='cpu_cache'
+        if key is not None:
+            with lock:
+                result=cache.get(key)
+                if result is not None: cache.move_to_end(key)
         if result is None:
             src=np.frombuffer(raw,dtype='<f4').reshape(h,w,4)
-            out,mask=repair(src,plan,s)
+            out,mask,actual,reason=await run_in_threadpool(dispatch,src,plan,s,engine)
             if mode=='mask':
                 out=np.ones_like(src); out[:,:,:3]=mask[:,:,None]
             result=out.astype('<f4',copy=False).tobytes()
-            if len(result)<=CACHE_LIMIT:
+            if key is not None and len(result)<=CACHE_LIMIT:
                 with lock:
                     if key not in cache:
                         while cache and cache_bytes+len(result)>CACHE_LIMIT:
                             _,v=cache.popitem(last=False); cache_bytes-=len(v)
                         cache[key]=result; cache_bytes+=len(result)
-        return Response(result,media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Unsupported':','.join(plan['unsupported'])})
+        if engine!='cpu':
+            logging.getLogger('uvicorn.error').info('VR engine requested=%s actual=%s reason=%s size=%dx%d',engine,actual,reason,w,h)
+        return Response(result,media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Unsupported':','.join(plan['unsupported']),'X-Engine':actual,'X-Engine-Reason':reason})
     except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
 
 @app.post('/temporal')
@@ -82,6 +95,9 @@ async def temporal_frame(request:Request):
         w=int(request.headers['x-width']); h=int(request.headers['x-height']); s=float(request.headers['x-strength'])
         prompt=bytes.fromhex(request.headers['x-prompt-hex']).decode('utf8'); profile=request.headers['x-profile']
         mode=request.headers.get('x-output','image')
+        engine=request.headers.get('x-engine','cpu')
+        if engine not in ('cpu','cuda','auto'): raise ValueError('Unknown restoration engine')
+        if engine!='cpu': logging.getLogger('uvicorn.error').info('VR engine requested=%s actual=cpu reason=temporal_cpu',engine)
         expected=w*h*16*3
         if min(w,h)<8 or expected>512*1024*1024 or len(prompt)>4096 or not 0<=s<=1 or mode not in ('image','mask'): raise ValueError('Invalid temporal request')
         log_frame_diagnostic(request,'/temporal',w,h)
@@ -97,5 +113,5 @@ async def temporal_frame(request:Request):
         logging.getLogger('uvicorn.error').info('VR temporal result status=%s candidates=%d valid_neighbors=%d consensus=%d context_rejected=%d accepted=%d',report['status'],report['candidates'],report['valid_neighbors'],report['consensus'],report['context_rejected'],report['accepted'])
         if mode=='mask':
             out=np.ones_like(out);out[:,:,:3]=mask[:,:,None]
-        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus','X-Temporal-Status':report['status'],'X-Temporal-Accepted':str(report['accepted'])})
+        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus','X-Temporal-Status':report['status'],'X-Temporal-Accepted':str(report['accepted']),'X-Engine':'cpu','X-Engine-Reason':'temporal_cpu'})
     except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
