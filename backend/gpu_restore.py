@@ -5,6 +5,8 @@ Only the supported operations run on CUDA; unsupported plans use CPU in full.
 """
 import contextlib
 import importlib
+import json
+from pathlib import Path
 import logging
 import os
 import sys
@@ -50,7 +52,11 @@ def capabilities(*,refresh=False):
         if not refresh and _probe is not None and now-_probe_time<10:
             return dict(_probe)
         result={'available':False,'supported_operations':sorted(SUPPORTED),
-                'temporal_engine':'cpu','reason':'unavailable'}
+                'temporal_engine':'cpu','reason':'unavailable','python':sys.executable}
+        status_path=os.environ.get('VIDEORESTORE_CUDA_STATUS')
+        if status_path:
+            try:result['setup']=json.loads(Path(status_path).read_text(encoding='utf-8-sig'))
+            except (OSError,ValueError):pass
         try:
             index,reserve=_config()
             result.update(device=index,reserve_mib=reserve)
@@ -59,6 +65,7 @@ def capabilities(*,refresh=False):
             result.update(available=True,reason='cuda_runtime_available',cupy_version=cp.__version__)
         except Exception as exc:
             result['reason']=type(exc).__name__
+            result['detail']=str(exc)[:2048]
         _probe=dict(result);_probe_time=now
         return result
 

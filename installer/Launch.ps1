@@ -53,11 +53,15 @@ if ($CheckOnly) {Write-Host "Verified launch target $version";return}
 $cache=Join-Path $env:LOCALAPPDATA 'VideoRestore'
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
 $env:VIDEORESTORE_PLAN_DIR=Join-Path $cache 'plans'
+$env:VIDEORESTORE_BACKEND_PYTHON=$python
 $cudaSetup=Join-Path $dir 'backend\Setup-Cuda.ps1'
 if (Test-Path -LiteralPath $cudaSetup) {
   try {& $cudaSetup -Python $python -Cache $cache}
   catch {Write-Warning "Optional CUDA setup failed: $($_.Exception.Message). Continuing with CPU."}
 }
+$backendPython=$env:VIDEORESTORE_BACKEND_PYTHON
+if (!$backendPython -or !(Test-Path -LiteralPath $backendPython -PathType Leaf)) {$backendPython=$python}
+Write-Host "Backend Python: $backendPython"
 Set-Location $cache
-& $python -m uvicorn server:app --app-dir (Join-Path $dir 'backend') --host 127.0.0.1 --port 8765 --workers 1 --no-use-colors
+& $backendPython -m uvicorn server:app --app-dir (Join-Path $dir 'backend') --host 127.0.0.1 --port 8765 --workers 1 --no-use-colors
 if ($LASTEXITCODE) {throw 'Backend exited with an error; check port 8765 and logs.'}

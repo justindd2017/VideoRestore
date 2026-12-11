@@ -59,3 +59,17 @@ def test_cuda_equivalence_if_hardware_available():
         assert np.allclose(y,a,atol=2e-5)
         assert np.array_equal(m,b)
         assert np.array_equal(y[:,:,3],x[:,:,3])
+
+def test_capability_reports_setup_failure(tmp_path,monkeypatch):
+    import json
+    status=tmp_path/'cuda-setup.json'
+    status.write_text(json.dumps({'status':'failed','detail':'CUDA kernel self-test failed'}),encoding='utf-8-sig')
+    monkeypatch.setenv('VIDEORESTORE_CUDA_STATUS',str(status))
+    def missing():raise ModuleNotFoundError("No module named 'cupy'")
+    monkeypatch.setattr(g,'_runtime',missing)
+    result=g.capabilities(refresh=True)
+    assert result['available'] is False
+    assert result['setup']['status']=='failed'
+    assert "No module named 'cupy'" in result['detail']
+    assert result['python']==sys.executable
+    monkeypatch.setattr(g,'_probe',None)
