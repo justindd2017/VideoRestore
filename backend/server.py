@@ -7,12 +7,20 @@ from fastapi.responses import Response
 from restore import rule_plan, repair, validate_plan
 from planning import approved_plan, create_draft, approve, profiles
 
-app=FastAPI(title='Universal Restore prototype',version='1.1.0rc1')
+app=FastAPI(title='Universal Restore prototype',version='1.1.0rc5')
 MAX_BYTES=256*1024*1024
 CACHE_LIMIT=128*1024*1024
 cache=OrderedDict(); cache_bytes=0; lock=threading.Lock()
+def log_frame_diagnostic(request,route,w,h):
+    # This header is optional for older plugins. Strip control characters and
+    # bound its size; never log prompt text or pixel data.
+    detail=request.headers.get('x-vr-diagnostic')
+    if detail is None: return
+    detail=''.join(ch if 32<=ord(ch)<127 else '?' for ch in detail[:2048])
+    logging.getLogger('uvicorn.error').info('VR temporal route=%s size=%dx%d %s',route,w,h,detail)
+
 @app.get('/health')
-def health(): return {'status':'ok','protocol':2,'engines':['conservative_cpu','temporal_dust'],'color':'normalized display-referred straight RGBA32F'}
+def health(): return {'status':'ok','protocol':2,'version':'1.1.0-rc.5','engines':['conservative_cpu','temporal_dust'],'color':'normalized display-referred straight RGBA32F'}
 @app.post('/plan')
 async def plan(request:Request):
     p=await request.json()
@@ -38,6 +46,7 @@ async def frame(request:Request):
         mode=request.headers.get('x-output','image'); allow_partial=request.headers.get('x-allow-partial','0')=='1'
         if mode not in ('image','mask'): raise ValueError('Unknown output mode')
         if w<=0 or h<=0 or w*h*16>MAX_BYTES or len(prompt)>4096: raise ValueError('Invalid dimensions or prompt length')
+        log_frame_diagnostic(request,'/frame',w,h)
         raw=bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
@@ -75,6 +84,7 @@ async def temporal_frame(request:Request):
         mode=request.headers.get('x-output','image')
         expected=w*h*16*3
         if min(w,h)<8 or expected>512*1024*1024 or len(prompt)>4096 or not 0<=s<=1 or mode not in ('image','mask'): raise ValueError('Invalid temporal request')
+        log_frame_diagnostic(request,'/temporal',w,h)
         raw=bytearray()
         async for chunk in request.stream():
             if len(raw)+len(chunk)>expected: raise ValueError('Too many bytes')

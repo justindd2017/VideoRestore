@@ -16,6 +16,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <map>
+#include <mutex>
+#include <memory>
 
 static OfxHost* host=nullptr;
 static const OfxPropertySuiteV1* P=nullptr;
@@ -25,13 +28,14 @@ static void require(OfxStatus s){if(s!=kOfxStatOK)throw std::runtime_error("OFX 
 struct HTTP { HINTERNET h=nullptr; explicit HTTP(HINTERNET v):h(v){if(!h)throw std::runtime_error("HTTP unavailable");} ~HTTP(){WinHttpCloseHandle(h);} HTTP(const HTTP&)=delete; };
 struct Image {OfxPropertySetHandle h=nullptr; ~Image(){if(h)E->clipReleaseImage(h);} };
 static std::wstring hex(const char* s){std::wstring r;const wchar_t* d=L"0123456789abcdef";for(const unsigned char* p=reinterpret_cast<const unsigned char*>(s);*p;++p){r+=d[*p>>4];r+=d[*p&15];}return r;}
-static std::vector<float> process(const std::vector<float>& src,int w,int h,const char* prompt,const char* profile,double strength,int mask,bool temporal=false){
-    HTTP session(WinHttpOpen(L"VideoRestore/1.1",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
+static std::vector<float> process(const std::vector<float>& src,int w,int h,const char* prompt,const char* profile,double strength,int mask,bool temporal,const std::string& diagnostic){
+    HTTP session(WinHttpOpen(L"VideoRestore/1.1-rc5",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     WinHttpSetTimeouts(session.h,3000,3000,120000,120000);
     HTTP conn(WinHttpConnect(session.h,L"127.0.0.1",8765,0));
     HTTP req(WinHttpOpenRequest(conn.h,L"POST",temporal?L"/temporal":L"/frame",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0));
     std::wstring prof;for(const char* p=profile;*p;p++){if(!((*p>='a'&&*p<='z')||(*p>='0'&&*p<='9')||*p=='-'||*p=='_'))throw std::runtime_error("bad profile");prof+=wchar_t(*p);}
     std::wstring headers=L"Content-Type: application/octet-stream\r\nX-Width: "+std::to_wstring(w)+L"\r\nX-Height: "+std::to_wstring(h)+L"\r\nX-Strength: "+std::to_wstring(strength)+L"\r\nX-Profile: "+prof+L"\r\nX-Prompt-Hex: "+hex(prompt)+L"\r\nX-Output: "+(mask?L"mask":L"image")+L"\r\n";
+    headers+=L"X-VR-Diagnostic: "+std::wstring(diagnostic.begin(),diagnostic.end())+L"\r\n";
     DWORD bytes=static_cast<DWORD>(src.size()*sizeof(float));
     if(!WinHttpSendRequest(req.h,headers.c_str(),static_cast<DWORD>(headers.size()),const_cast<float*>(src.data()),bytes,bytes,0)||!WinHttpReceiveResponse(req.h,nullptr))throw std::runtime_error("Server unavailable");
     DWORD code=0,size=sizeof(code);if(!WinHttpQueryHeaders(req.h,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&code,&size,WINHTTP_NO_HEADER_INDEX)||code!=200)throw std::runtime_error("Backend rejected frame; inspect server log or /plan");
@@ -40,30 +44,88 @@ static std::vector<float> process(const std::vector<float>& src,int w,int h,cons
     char extra;DWORD got=0;if(!WinHttpReadData(req.h,&extra,1,&got)||got)throw std::runtime_error("Unexpected extra frame data");return dst;
 }
 static void defineString(OfxParamSetHandle ps,const char* name,const char* label,const char* value,bool multiline=false){OfxPropertySetHandle p;require(A->paramDefine(ps,kOfxParamTypeString,name,&p));P->propSetString(p,kOfxPropLabel,0,label);P->propSetString(p,kOfxParamPropDefault,0,value);P->propSetInt(p,kOfxParamPropAnimates,0,0);if(multiline)P->propSetString(p,kOfxParamPropStringMode,0,kOfxParamStringIsMultiLine);}
-static bool temporalEnabled(OfxImageEffectHandle effect){
-    int supported=0;
-    if(P->propGetInt(host->host,kOfxImageEffectPropTemporalClipAccess,0,&supported)!=kOfxStatOK||!supported)return false;
-    OfxParamSetHandle ps;OfxParamHandle param;int enabled=0;
-    require(E->getParamSet(effect,&ps));require(A->paramGetHandle(ps,"temporal",&param,nullptr));require(A->paramGetValue(param,&enabled));
-    return enabled!=0;
+// All diagnostic values are locally generated ASCII tokens or numeric properties.
+// Do not send prompts, paths or pixel contents in diagnostic headers.
+struct InstanceDiagnostics {
+    std::mutex mutex;
+    std::map<double,std::string> framesNeeded;
+};
+static InstanceDiagnostics* diagnostics(OfxImageEffectHandle effect){
+    OfxPropertySetHandle props;void* ptr=nullptr;
+    if(E->getPropertySet(effect,&props)!=kOfxStatOK||P->propGetPointer(props,kOfxPropInstanceData,0,&ptr)!=kOfxStatOK)return nullptr;
+    return static_cast<InstanceDiagnostics*>(ptr);
 }
-static bool neighborsAvailable(OfxImageClipHandle clip,double time){
-    OfxPropertySetHandle props;double range[2];
-    if(E->clipGetPropertySet(clip,&props)!=kOfxStatOK||P->propGetDoubleN(props,kOfxImageEffectPropFrameRange,2,range)!=kOfxStatOK)return false;
-    return std::isfinite(time)&&std::isfinite(range[0])&&std::isfinite(range[1])&&time-1>=range[0]&&time+1<=range[1];
+static void noteFramesNeeded(OfxImageEffectHandle effect,double t,const std::string& status){
+    auto* d=diagnostics(effect);if(!d||!std::isfinite(t))return;
+    std::lock_guard<std::mutex> lock(d->mutex);
+    if(d->framesNeeded.size()>=128)d->framesNeeded.clear();
+    d->framesNeeded[t]=status;
 }
-static bool appendNeighbor(OfxImageClipHandle clip,double time,const int* bounds,std::vector<float>& data){
-    Image im;if(E->clipGetImage(clip,time,nullptr,&im.h)!=kOfxStatOK||!im.h)return false;
+static std::string framesNeededStatus(OfxImageEffectHandle effect,double t){
+    auto* d=diagnostics(effect);if(!d||!std::isfinite(t))return "not_observed";
+    std::lock_guard<std::mutex> lock(d->mutex);
+    auto it=d->framesNeeded.find(t);return it==d->framesNeeded.end()?"not_observed":it->second;
+}
+struct TemporalCapability {
+    int hostValue=0,enabled=0; OfxStatus hostStatus=kOfxStatFailed,paramStatus=kOfxStatFailed;
+};
+static TemporalCapability temporalCapability(OfxImageEffectHandle effect){
+    TemporalCapability c;
+    c.hostStatus=P->propGetInt(host->host,kOfxImageEffectPropTemporalClipAccess,0,&c.hostValue);
+    OfxParamSetHandle ps;OfxParamHandle param;
+    c.paramStatus=E->getParamSet(effect,&ps);
+    if(c.paramStatus==kOfxStatOK)c.paramStatus=A->paramGetHandle(ps,"temporal",&param,nullptr);
+    if(c.paramStatus==kOfxStatOK)c.paramStatus=A->paramGetValue(param,&c.enabled);
+    return c;
+}
+static std::string capabilityReason(const TemporalCapability& c){
+    if(c.paramStatus!=kOfxStatOK)return "temporal_param_unavailable";
+    if(!c.enabled)return "temporal_disabled";
+    if(c.hostStatus!=kOfxStatOK)return "host_temporal_property_unavailable";
+    if(!c.hostValue)return "host_temporal_unsupported";
+    return "ready";
+}
+struct SourceRange {
+    double lo=0,hi=0;OfxStatus status=kOfxStatFailed;
+    bool valid()const{return status==kOfxStatOK&&std::isfinite(lo)&&std::isfinite(hi)&&lo<=hi;}
+};
+static SourceRange sourceRange(OfxImageClipHandle clip){
+    SourceRange r;OfxPropertySetHandle props;double range[2]={0,0};
+    r.status=E->clipGetPropertySet(clip,&props);
+    if(r.status==kOfxStatOK)r.status=P->propGetDoubleN(props,kOfxImageEffectPropFrameRange,2,range);
+    r.lo=range[0];r.hi=range[1];return r;
+}
+static std::string rangeReason(const SourceRange& r,double t){
+    if(!r.valid()||!std::isfinite(t))return "source_range_unavailable";
+    if(t-1<r.lo||t+1>r.hi)return "clip_boundary";
+    return "ready";
+}
+static std::string boundsString(const int* b){
+    return std::to_string(b[0])+","+std::to_string(b[1])+","+std::to_string(b[2])+","+std::to_string(b[3]);
+}
+static std::string appendNeighbor(OfxImageClipHandle clip,double time,const int* bounds,std::vector<float>& data){
+    Image im;auto status=E->clipGetImage(clip,time,nullptr,&im.h);
+    if(status!=kOfxStatOK)return "clipGetImage_status_"+std::to_string(status);
+    if(!im.h)return "null_image";
     int b[4],stride;char *depth=nullptr,*comp=nullptr;void* ptr=nullptr;
-    if(P->propGetIntN(im.h,kOfxImagePropBounds,4,b)!=kOfxStatOK||!std::equal(b,b+4,bounds)||
-       P->propGetString(im.h,kOfxImageEffectPropPixelDepth,0,&depth)!=kOfxStatOK||!depth||std::strcmp(depth,kOfxBitDepthFloat)||
-       P->propGetString(im.h,kOfxImageEffectPropComponents,0,&comp)!=kOfxStatOK||!comp||std::strcmp(comp,kOfxImageComponentRGBA)||
-       P->propGetInt(im.h,kOfxImagePropRowBytes,0,&stride)!=kOfxStatOK||
-       P->propGetPointer(im.h,kOfxImagePropData,0,&ptr)!=kOfxStatOK||!ptr)return false;
-    int w=b[2]-b[0],h=b[3]-b[1];if(std::abs(int64_t(stride))<int64_t(w)*16)return false;
+    if(P->propGetIntN(im.h,kOfxImagePropBounds,4,b)!=kOfxStatOK)return "bounds_unavailable";
+    if(!std::equal(b,b+4,bounds))return "bounds_mismatch_"+boundsString(b);
+    if(P->propGetString(im.h,kOfxImageEffectPropPixelDepth,0,&depth)!=kOfxStatOK||!depth||std::strcmp(depth,kOfxBitDepthFloat))return "depth_not_float";
+    if(P->propGetString(im.h,kOfxImageEffectPropComponents,0,&comp)!=kOfxStatOK||!comp||std::strcmp(comp,kOfxImageComponentRGBA))return "components_not_rgba";
+    if(P->propGetInt(im.h,kOfxImagePropRowBytes,0,&stride)!=kOfxStatOK)return "row_bytes_unavailable";
+    if(P->propGetPointer(im.h,kOfxImagePropData,0,&ptr)!=kOfxStatOK||!ptr)return "data_unavailable";
+    int w=b[2]-b[0],h=b[3]-b[1];if(std::abs(int64_t(stride))<int64_t(w)*16)return "row_bytes_invalid";
     size_t offset=data.size();data.resize(offset+size_t(w)*h*4);
     for(int y=0;y<h;y++)std::memcpy(data.data()+offset+size_t(y)*w*4,(char*)ptr+ptrdiff_t(y)*stride,size_t(w)*16);
-    return true;
+    return "ok";
+}
+static std::string fieldToken(OfxStatus status,const char* field){
+    if(status!=kOfxStatOK||!field)return "unavailable";
+    if(!std::strcmp(field,kOfxImageFieldNone))return "none";
+    if(!std::strcmp(field,"OfxImageFieldBoth"))return "both";
+    if(!std::strcmp(field,"OfxImageFieldUpper"))return "upper";
+    if(!std::strcmp(field,"OfxImageFieldLower"))return "lower";
+    return "other";
 }
 static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandle in,OfxPropertySetHandle outArgs){
     try {
@@ -83,14 +145,28 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
         return kOfxStatOK;
       }
       if(!std::strcmp(action,kOfxImageEffectActionGetFramesNeeded)){
-        if(!temporalEnabled(effect))return kOfxStatReplyDefault;
-        double t;require(P->propGetDouble(in,kOfxPropTime,0,&t));OfxImageClipHandle source;
-        require(E->clipGetHandle(effect,"Source",&source,nullptr));
-        if(!neighborsAvailable(source,t))return kOfxStatReplyDefault;
-        double range[]={t-1,t+1};require(P->propSetDoubleN(outArgs,"OfxImageClipPropFrameRange_Source",2,range));
-        return kOfxStatOK;
+        double t;require(P->propGetDouble(in,kOfxPropTime,0,&t));
+        auto reason=capabilityReason(temporalCapability(effect));
+        if(reason!="ready"){noteFramesNeeded(effect,t,reason);return kOfxStatReplyDefault;}
+        OfxImageClipHandle source;require(E->clipGetHandle(effect,"Source",&source,nullptr));
+        reason=rangeReason(sourceRange(source),t);
+        if(reason!="ready"){noteFramesNeeded(effect,t,reason);return kOfxStatReplyDefault;}
+        double range[]={t-1,t+1};
+        auto status=P->propSetDoubleN(outArgs,"OfxImageClipPropFrameRange_Source",2,range);
+        noteFramesNeeded(effect,t,status==kOfxStatOK?"requested":"request_status_"+std::to_string(status));
+        require(status);return kOfxStatOK;
       }
-      if(!std::strcmp(action,kOfxActionCreateInstance)||!std::strcmp(action,kOfxActionDestroyInstance)||!std::strcmp(action,kOfxActionUnload))return kOfxStatOK;
+      if(!std::strcmp(action,kOfxActionCreateInstance)){
+        OfxPropertySetHandle props;require(E->getPropertySet(effect,&props));
+        auto data=std::make_unique<InstanceDiagnostics>();
+        require(P->propSetPointer(props,kOfxPropInstanceData,0,data.get()));data.release();return kOfxStatOK;
+      }
+      if(!std::strcmp(action,kOfxActionDestroyInstance)){
+        auto* data=diagnostics(effect);OfxPropertySetHandle props;
+        if(E->getPropertySet(effect,&props)==kOfxStatOK)P->propSetPointer(props,kOfxPropInstanceData,0,nullptr);
+        delete data;return kOfxStatOK;
+      }
+      if(!std::strcmp(action,kOfxActionUnload))return kOfxStatOK;
       if(!std::strcmp(action,kOfxImageEffectActionRender)){
         double t;require(P->propGetDouble(in,kOfxPropTime,0,&t));int window[4];require(P->propGetIntN(in,kOfxImageEffectPropRenderWindow,4,window));
         OfxImageClipHandle source,output;require(E->clipGetHandle(effect,"Source",&source,nullptr));require(E->clipGetHandle(effect,"Output",&output,nullptr));Image src,dst;require(E->clipGetImage(source,t,nullptr,&src.h));require(E->clipGetImage(output,t,nullptr,&dst.h));
@@ -108,17 +184,41 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
         if(E->abort(effect))return kOfxStatFailed;
         bool temporal=false;std::vector<float> batch;
         char* field=nullptr;
-        bool fullFrame=P->propGetString(in,kOfxImageEffectPropFieldToRender,0,&field)==kOfxStatOK && field && !std::strcmp(field,kOfxImageFieldNone);
-        // At the clip boundary, with unsupported fielding, or if neighbors are unavailable, use original single-frame path.
-        if(strength>0 && fullFrame && temporalEnabled(effect) && neighborsAvailable(source,t) && uint64_t(w)*h*16*3<=512ull*1024*1024){
+        auto fieldStatus=P->propGetString(in,kOfxImageEffectPropFieldToRender,0,&field);
+        std::string fieldName=fieldToken(fieldStatus,field);
+        auto capability=temporalCapability(effect);auto range=sourceRange(source);
+        std::string reason=capabilityReason(capability),prev="not_attempted",next="not_attempted";
+        if(reason=="ready"){
+            if(strength<=0)reason="zero_strength";
+            else if(fieldName!="none")reason=fieldName=="unavailable"?"field_property_unavailable":"field_not_progressive";
+            else if(std::min(w,h)<8)reason="frame_too_small";
+            else if(uint64_t(w)*h*16*3>512ull*1024*1024)reason="transport_budget";
+            else reason=rangeReason(range,t);
+        }
+        if(reason=="ready"){
             batch.reserve(packed.size()*3);
-            if(appendNeighbor(source,t-1,sb,batch)){
+            prev=appendNeighbor(source,t-1,sb,batch);
+            if(prev!="ok")reason="previous_frame_failed";
+            else {
                 batch.insert(batch.end(),packed.begin(),packed.end());
-                if(!E->abort(effect)&&appendNeighbor(source,t+1,sb,batch))temporal=true;
+                if(!E->abort(effect)){
+                    next=appendNeighbor(source,t+1,sb,batch);
+                    if(next=="ok"){temporal=true;reason="temporal_active";}
+                    else reason="next_frame_failed";
+                }
             }
         }
         if(E->abort(effect))return kOfxStatFailed;
-        auto restored=process(temporal?batch:packed,w,h,promptCopy.c_str(),profileCopy.c_str(),strength,mask,temporal);
+        std::string trace="version=rc5 reason="+reason+
+            " enabled="+std::to_string(capability.enabled)+" param_status="+std::to_string(capability.paramStatus)+
+            " host_temporal="+std::to_string(capability.hostValue)+" host_status="+std::to_string(capability.hostStatus)+
+            " field="+fieldName+" field_status="+std::to_string(fieldStatus)+
+            " time="+std::to_string(t)+" requested="+std::to_string(t-1)+","+std::to_string(t+1)+
+            " source_range="+(range.valid()?std::to_string(range.lo)+","+std::to_string(range.hi):"unavailable")+
+            " range_status="+std::to_string(range.status)+" frames_needed="+framesNeededStatus(effect,t)+
+            " bounds="+boundsString(sb)+" previous="+prev+" next="+next+
+            " strength="+std::to_string(strength);
+        auto restored=process(temporal?batch:packed,w,h,promptCopy.c_str(),profileCopy.c_str(),strength,mask,temporal,trace);
         if(E->abort(effect))return kOfxStatFailed;
         for(int y=window[1];y<window[3];y++)std::memcpy((char*)dp+ptrdiff_t(y-db[1])*dr+ptrdiff_t(window[0]-db[0])*16,restored.data()+(size_t(y-sb[1])*w+window[0]-sb[0])*4,size_t(window[2]-window[0])*16);
         return kOfxStatOK;
@@ -127,6 +227,6 @@ static OfxStatus entry(const char* action,const void* handle,OfxPropertySetHandl
     }catch(...){return kOfxStatFailed;}
 }
 static void setHost(OfxHost* h){host=h;}
-static OfxPlugin plugin={kOfxImageEffectPluginApi,1,"org.localrestore.UniversalRestore",0,2,setHost,entry};
+static OfxPlugin plugin={kOfxImageEffectPluginApi,1,"org.localrestore.UniversalRestore",0,3,setHost,entry};
 extern "C" __declspec(dllexport) int OfxGetNumberOfPlugins(){return 1;}
 extern "C" __declspec(dllexport) OfxPlugin* OfxGetPlugin(int n){return n==0?&plugin:nullptr;}
