@@ -7,6 +7,7 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <cstdint>
 #include <cstddef>

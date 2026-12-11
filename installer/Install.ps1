@@ -31,13 +31,14 @@ function Select-Version($v) {
     $stage=Join-Path $OfxDestination ('VideoRestore-stage-'+[Guid]::NewGuid().ToString('N'))
     $backup=Join-Path $Root ('ofx-backup-'+[Guid]::NewGuid().ToString('N'))
     Copy-Item -LiteralPath $bundle -Destination $stage -Recurse
+    $oldMoved=$false;$newMoved=$false
     try {
-      if (Test-Path -LiteralPath $dest) {Move-Item -LiteralPath $dest -Destination $backup}
-      Move-Item -LiteralPath $stage -Destination $dest
+      if (Test-Path -LiteralPath $dest) {Move-Item -LiteralPath $dest -Destination $backup;$oldMoved=$true}
+      Move-Item -LiteralPath $stage -Destination $dest;$newMoved=$true
       Set-Content -LiteralPath $current -Value $v -Encoding ascii
     } catch {
-      if (Test-Path -LiteralPath $dest) {Remove-Item -LiteralPath $dest -Recurse -Force}
-      if (Test-Path -LiteralPath $backup) {Move-Item -LiteralPath $backup -Destination $dest}
+      if ($newMoved -and (Test-Path -LiteralPath $dest)) {Remove-Item -LiteralPath $dest -Recurse -Force}
+      if ($oldMoved -and (Test-Path -LiteralPath $backup)) {Move-Item -LiteralPath $backup -Destination $dest}
       throw
     } finally {
       if (Test-Path -LiteralPath $stage) {Remove-Item -LiteralPath $stage -Recurse -Force}

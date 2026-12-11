@@ -49,3 +49,6 @@ See [reviewed local LLM plans](docs/v0.2.md). This branch adds explicit plan app
 
 ## Cumulative development candidate
 See [v1.0 integration notes](docs/v1.0.md) and the version-specific documents in `docs/`. The baseline above describes v0.1; additional modules include offline temporal repair, film/tape model runners, capture fusion, audio and Resolve scripting, GPU admission, batch reports, and installer/presets. These are source implementations, not a validated release. The newly added tests have not yet been run on the target hardware. Keep original recordings.
+
+## 1.1 release candidate
+See [Windows package and host validation](docs/v1.1.md). The native OFX filter adds opt-in three-frame temporal dust repair; the unified ZIP installer includes Python 3.12 dependency wheels. Actual Resolve/Fusion and GPU compatibility remains unverified. CI validates before promotion and publication as a prerelease.

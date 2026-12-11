@@ -18,7 +18,8 @@ Get-ChildItem -LiteralPath $stage -Filter '__pycache__' -Recurse -Directory | Re
 $wheelhouse=Join-Path $stage 'wheelhouse'
 & python -m pip download --only-binary=:all: -r (Join-Path $root 'backend\requirements.txt') -d $wheelhouse
 if ($LASTEXITCODE) {throw 'Wheelhouse download failed'}
-$testRoot=Join-Path $env:RUNNER_TEMP ('VideoRestore-smoke-'+[Guid]::NewGuid().ToString('N'))
+$tempRoot=if($env:RUNNER_TEMP){$env:RUNNER_TEMP}else{[IO.Path]::GetTempPath()}
+$testRoot=Join-Path $tempRoot ('VideoRestore-smoke-'+[Guid]::NewGuid().ToString('N'))
 try {
   # CI smoke-test installation without touching system OFX plugin directory.
   & (Join-Path $stage 'Install.ps1') -BackendOnly -Root $testRoot

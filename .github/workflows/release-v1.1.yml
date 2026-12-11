@@ -1,0 +1,138 @@
+name: VideoRestore 1.1 release candidate
+on:
+  push:
+    branches: ['v1.1']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: videorestore-v1-1-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.source.outputs.base }}
+      head: ${{ steps.source.outputs.head }}
+    steps:
+      - name: Fetch exact SHA-256 development source
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags origin refs/heads/main:refs/remotes/origin/main refs/heads/v1.1:refs/remotes/origin/v1.1
+          base=$(git rev-parse refs/remotes/origin/main)
+          head=$(git rev-parse refs/remotes/origin/v1.1)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$head" == "$GITHUB_SHA" ]]
+          fi
+          git merge-base --is-ancestor "$base" "$head"
+          [[ "$(git show "$head:VERSION")" == "1.1.0-rc.1" ]]
+          git archive --format=zip --output="$RUNNER_TEMP/source.zip" "$head"
+          printf 'base=%s\nhead=%s\n' "$base" "$head" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v1.1-validated-source
+          path: ${{ runner.temp }}/source.zip
+          if-no-files-found: error
+  python-tests:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: v1.1-validated-source
+      - run: python -m zipfile -e source.zip .
+      - run: python -m pip install -r backend/requirements.txt pytest httpx
+      - run: python -m compileall -q backend
+      - run: python -m pytest -q tests
+  windows-package:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: v1.1-validated-source
+      - run: python -m zipfile -e source.zip .
+      - name: Fetch OpenFX SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/AcademySoftwareFoundation/openfx.git sdk
+          if ($LASTEXITCODE) {throw 'SDK fetch failed'}
+          git -C sdk rev-parse HEAD | Set-Content -Encoding ascii sdk-revision.txt
+          if ($LASTEXITCODE) {throw 'SDK revision missing'}
+      - name: Compile OFX
+        shell: pwsh
+        run: ./build_ofx.ps1 -OfxSdk ./sdk
+      - name: Package and smoke test offline installer
+        shell: pwsh
+        run: |
+          ./installer/package.ps1
+          Copy-Item sdk-revision.txt release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoRestore-1.1.0-rc.1-Windows-x64
+          path: |
+            release/*.zip
+            release/*.sha256
+            release/sdk-revision.txt
+          if-no-files-found: error
+  promote:
+    needs: [prepare, python-tests, windows-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Promote exactly the validated commit and create version tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_BASE: ${{ needs.prepare.outputs.base }}
+          EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git_remote() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+          git_remote fetch --no-tags origin refs/heads/main:refs/remotes/origin/main refs/heads/v1.1:refs/remotes/origin/v1.1
+          [[ "$(git rev-parse refs/remotes/origin/main)" == "$EXPECT_BASE" ]]
+          [[ "$(git rev-parse refs/remotes/origin/v1.1)" == "$EXPECT_HEAD" ]]
+          git merge-base --is-ancestor "$EXPECT_BASE" "$EXPECT_HEAD"
+          git tag v1.1.0-rc.1 "$EXPECT_HEAD"
+          git_remote push --atomic --force-with-lease="refs/heads/main:$EXPECT_BASE" --force-with-lease="refs/heads/v1.1:$EXPECT_HEAD" origin "$EXPECT_HEAD:refs/heads/main" ":refs/heads/v1.1" refs/tags/v1.1.0-rc.1
+  prerelease:
+    needs: [prepare, promote, windows-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VideoRestore-1.1.0-rc.1-Windows-x64
+          path: package
+      - name: Verify package checksum and publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
+        run: |
+          set -euo pipefail
+          cd package
+          sha256sum -c VideoRestore-1.1.0-rc.1-Windows-x64.zip.sha256
+          gh release create v1.1.0-rc.1 --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "VideoRestore 1.1.0-rc.1" --notes "CI-validated Windows integration candidate. Requires Python 3.12 x64. Extract ZIP, verify SHA-256, close Resolve, run Install.ps1 as administrator, and start Launch.ps1. Native OFX temporal dust access is experimental. Resolve/Fusion host, A4500 GPU, and third-party model tests remain outstanding. Source commit: $EXPECT_HEAD." VideoRestore-1.1.0-rc.1-Windows-x64.zip VideoRestore-1.1.0-rc.1-Windows-x64.zip.sha256 sdk-revision.txt
