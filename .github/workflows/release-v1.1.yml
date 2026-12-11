@@ -70,6 +70,12 @@ jobs:
         with:
           name: v1.1-validated-source
       - run: python -m zipfile -e source.zip .
+      - name: Parse all PowerShell scripts (Windows PowerShell 5.1)
+        shell: powershell
+        run: ./installer/Test-Syntax.ps1
+      - name: Parse all PowerShell scripts (PowerShell 7)
+        shell: pwsh
+        run: ./installer/Test-Syntax.ps1
       - name: Fetch OpenFX SDK
         shell: pwsh
         run: |
@@ -81,7 +87,7 @@ jobs:
         shell: pwsh
         run: ./build_ofx.ps1 -OfxSdk ./sdk
       - name: Package and smoke test offline installer
-        shell: pwsh
+        shell: powershell
         run: |
           ./installer/package.ps1
           Copy-Item sdk-revision.txt release/
