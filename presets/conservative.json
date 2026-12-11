@@ -1,0 +1,7 @@
+{
+  "super8": {"profile":"super8","operations":["dust"],"unsupported":[],"strength":0.25},
+  "regular8": {"profile":"regular8","operations":["dust"],"unsupported":[],"strength":0.25},
+  "vhs": {"profile":"vhs","operations":["chroma_noise"],"unsupported":[],"strength":0.35},
+  "video8": {"profile":"video8","operations":["chroma_noise"],"unsupported":[],"strength":0.35},
+  "hi8": {"profile":"hi8","operations":["chroma_noise"],"unsupported":[],"strength":0.25}
+}
