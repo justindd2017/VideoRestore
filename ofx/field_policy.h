@@ -15,13 +15,17 @@ struct FieldInfo {
 inline FieldInfo classifyField(OfxStatus status,const char* raw) {
     FieldInfo f; f.status=status;
     if(status!=kOfxStatOK||!raw)return f;
+    // Resolve may return success with an empty image-level field property.
+    // Empty means missing metadata, not an explicit field order. Preserve the
+    // raw diagnostic while allowing affirmative progressive clip metadata.
+    if(!*raw){f.raw="empty";return f;}
     if(!std::strcmp(raw,kOfxImageFieldNone))f.value=Field::none;
     else if(!std::strcmp(raw,kOfxImageFieldBoth))f.value=Field::both;
     else if(!std::strcmp(raw,kOfxImageFieldUpper))f.value=Field::upper;
     else if(!std::strcmp(raw,kOfxImageFieldLower))f.value=Field::lower;
     else f.value=Field::other;
     f.raw.clear();
-    for(size_t i=0;raw[i]&&i<80;++i) {
+    for(size_t i=0;i<80&&raw[i];++i) {
         unsigned char c=static_cast<unsigned char>(raw[i]);
         f.raw+=((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.')?static_cast<char>(c):'_';
     }

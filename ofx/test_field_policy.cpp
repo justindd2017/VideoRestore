@@ -14,6 +14,17 @@ int main(){
         auto ready=[](Field r,Field c,Field i){return std::string(vr::temporalFieldReason(r,c,i))=="ready";};
         check(ready(Field::none,Field::none,Field::none),"progressive");
         check(ready(Field::both,Field::none,Field::none),"both render progressive source");
+        // Reproduce the exact Resolve diagnostic: Both, None, empty, all status OK.
+        auto render=vr::classifyField(kOfxStatOK,kOfxImageFieldBoth);
+        auto clip=vr::classifyField(kOfxStatOK,kOfxImageFieldNone);
+        auto image=vr::classifyField(kOfxStatOK,"");
+        check(image.value==Field::unavailable&&image.raw=="empty"&&image.status==kOfxStatOK,"empty metadata retained");
+        check(ready(render.value,clip.value,image.value),"Resolve progressive clip with empty image field");
+        check(vr::progressiveSource(clip.value,image.value),"empty neighbor field with progressive clip");
+        check(!ready(render.value,Field::unavailable,image.value),"empty metadata alone is insufficient");
+        check(!ready(render.value,Field::upper,image.value),"empty metadata cannot override interlaced clip");
+        check(!ready(render.value,clip.value,vr::classifyField(kOfxStatOK,"UnrecognizedField").value),"unknown nonempty image field rejected");
+        check(!ready(image.value,clip.value,Field::none),"empty render field still rejected");
         check(ready(Field::both,Field::none,Field::unavailable),"progressive clip");
         check(ready(Field::both,Field::unavailable,Field::none),"progressive image");
         check(!ready(Field::both,Field::upper,Field::both),"interlaced clip");
