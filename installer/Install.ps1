@@ -3,19 +3,6 @@ param([switch]$Uninstall,[switch]$Rollback,[switch]$BackendOnly,
   [string]$OfxDestination=(Join-Path $env:CommonProgramFiles 'OFX\Plugins'))
 $ErrorActionPreference='Stop'
 if ($Uninstall -and $Rollback) {throw 'Choose one action'}
-$principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if (!$BackendOnly -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  function Quote-PS([string]$s) {return "'" + $s.Replace("'","''") + "'"}
-  $command='& '+(Quote-PS $PSCommandPath)+' -Root '+(Quote-PS $Root)+' -OfxDestination '+(Quote-PS $OfxDestination)
-  if ($Uninstall) {$command+=' -Uninstall'}
-  if ($Rollback) {$command+=' -Rollback'}
-  $command='try { '+$command+'; exit 0 } catch { Write-Error $_; exit 1 }'
-  $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-  Write-Host 'Requesting administrator permissions for OFX installation.'
-  $child=Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Wait -PassThru
-  if ($child.ExitCode -ne 0) {throw "Elevated installer exited with code $($child.ExitCode)."}
-  return
-}
 if (Get-Process Resolve,Fusion -ErrorAction SilentlyContinue) {throw 'Close Resolve and Fusion first.'}
 # Accept a release ZIP (flat layout) or the Git source tree (installer/).
 $launcherScript=Join-Path $PSScriptRoot 'Launch.ps1'
@@ -33,6 +20,45 @@ $version=(Get-Content -LiteralPath (Join-Path $package 'VERSION') -Raw).Trim()
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[0-9]+)?$') {throw 'Invalid package version'}
 $nativeBinary=Join-Path $package 'dist\UniversalRestore.ofx.bundle\Contents\Win64\UniversalRestore.ofx'
 $localWheelhouse=Join-Path $package 'wheelhouse'
+function Get-ReleaseFile([string]$Uri,[string]$Destination) {
+  $curl=Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  $errors=New-Object 'System.Collections.Generic.List[string]'
+  if ($curl) {
+    for ($attempt=1;$attempt -le 3;$attempt++) {
+      if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
+      Write-Host "Downloading $([IO.Path]::GetFileName($Destination)) with curl.exe (attempt $attempt of 3)"
+      $code=-1
+      try {
+        $saved=$ErrorActionPreference
+        $ErrorActionPreference='Continue'
+        & $curl.Source --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 20 --max-time 600 --output $Destination -- $Uri
+        $code=$LASTEXITCODE
+      } catch {$errors.Add("curl: $($_.Exception.Message)")}
+      finally {$ErrorActionPreference=$saved}
+      if ($code -eq 0 -and (Test-Path -LiteralPath $Destination -PathType Leaf) -and (Get-Item -LiteralPath $Destination).Length -gt 0) {return}
+      $errors.Add("curl exit $code")
+      if ($attempt -lt 3) {Start-Sleep -Seconds (2*$attempt)}
+    }
+  }
+  # Windows PowerShell 5.1 may default to older TLS settings. Enable TLS 1.2
+  # for the fallback without disabling certificate validation.
+  $oldProtocol=[Net.ServicePointManager]::SecurityProtocol
+  try {
+    [Net.ServicePointManager]::SecurityProtocol=$oldProtocol -bor [Net.SecurityProtocolType]::Tls12
+    for ($attempt=1;$attempt -le 3;$attempt++) {
+      if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
+      Write-Host "Downloading $([IO.Path]::GetFileName($Destination)) with PowerShell (attempt $attempt of 3)"
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -TimeoutSec 600 -ErrorAction Stop
+        if ((Test-Path -LiteralPath $Destination -PathType Leaf) -and (Get-Item -LiteralPath $Destination).Length -gt 0) {return}
+        $errors.Add('PowerShell returned an empty file')
+      } catch {$errors.Add("PowerShell: $($_.Exception.Message)")}
+      if ($attempt -lt 3) {Start-Sleep -Seconds (2*$attempt)}
+    }
+  } finally {[Net.ServicePointManager]::SecurityProtocol=$oldProtocol}
+  if (Test-Path -LiteralPath $Destination) {Remove-Item -LiteralPath $Destination -Force}
+  throw "Download failed for $Uri : $($errors -join '; ')"
+}
 # Rollback/uninstall operate on the installed files; do not download anything.
 if ($sourceLayout -and !$Uninstall -and !$Rollback -and (!(Test-Path -LiteralPath $nativeBinary -PathType Leaf) -or !(Test-Path -LiteralPath $localWheelhouse -PathType Container))) {
   if ($BackendOnly) {throw 'Source-layout CI requires a locally staged binary and wheelhouse.'}
@@ -44,11 +70,11 @@ if ($sourceLayout -and !$Uninstall -and !$Rollback -and (!(Test-Path -LiteralPat
     Write-Host "Source checkout detected. Downloading the compiled release v$version."
     $zip=Join-Path $temp $asset
     $sumFile="$zip.sha256"
-    Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile $sumFile
+    Get-ReleaseFile "$url.sha256" $sumFile
     $line=(Get-Content -LiteralPath $sumFile -Raw).Trim()
     $parts=$line -split '\s+',2
     if ($parts.Count -ne 2 -or $parts[0] -notmatch '^[0-9a-fA-F]{64}$' -or $parts[1] -cne $asset) {throw 'Invalid release checksum file.'}
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+    Get-ReleaseFile $url $zip
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ine $parts[0]) {throw 'Release package checksum mismatch; refusing installation.'}
     $extracted=Join-Path $temp 'package'
     Expand-Archive -LiteralPath $zip -DestinationPath $extracted
@@ -64,6 +90,19 @@ if ($sourceLayout -and !$Uninstall -and !$Rollback -and (!(Test-Path -LiteralPat
   } finally {
     if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Recurse -Force}
   }
+}
+$principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$BackendOnly -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  function Quote-PS([string]$s) {return "'" + $s.Replace("'","''") + "'"}
+  $command='& '+(Quote-PS $PSCommandPath)+' -Root '+(Quote-PS $Root)+' -OfxDestination '+(Quote-PS $OfxDestination)
+  if ($Uninstall) {$command+=' -Uninstall'}
+  if ($Rollback) {$command+=' -Rollback'}
+  $command='try { '+$command+'; exit 0 } catch { Write-Error $_; exit 1 }'
+  $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+  Write-Host 'Requesting administrator permissions for OFX installation.'
+  $child=Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -Wait -PassThru
+  if ($child.ExitCode -ne 0) {throw "Elevated installer exited with code $($child.ExitCode)."}
+  return
 }
 $Root=[IO.Path]::GetFullPath($Root)
 $versions=Join-Path $Root 'versions'
