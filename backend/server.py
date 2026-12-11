@@ -7,12 +7,12 @@ from fastapi.responses import Response
 from restore import rule_plan, repair, validate_plan
 from planning import approved_plan, create_draft, approve, profiles
 
-app=FastAPI(title='Universal Restore prototype',version='0.1.0')
+app=FastAPI(title='Universal Restore prototype',version='1.1.0rc1')
 MAX_BYTES=256*1024*1024
 CACHE_LIMIT=128*1024*1024
 cache=OrderedDict(); cache_bytes=0; lock=threading.Lock()
 @app.get('/health')
-def health(): return {'status':'ok','protocol':1,'engines':['conservative_cpu'],'color':'normalized display-referred straight RGBA32F'}
+def health(): return {'status':'ok','protocol':2,'engines':['conservative_cpu','temporal_dust'],'color':'normalized display-referred straight RGBA32F'}
 @app.post('/plan')
 async def plan(request:Request):
     p=await request.json()
@@ -62,4 +62,29 @@ async def frame(request:Request):
                             _,v=cache.popitem(last=False); cache_bytes-=len(v)
                         cache[key]=result; cache_bytes+=len(result)
         return Response(result,media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Unsupported':','.join(plan['unsupported'])})
+    except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
+
+@app.post('/temporal')
+async def temporal_frame(request:Request):
+    """Three contiguous full progressive frames: previous, current, next; return current only."""
+    from temporal_live import repair_center
+    from starlette.concurrency import run_in_threadpool
+    try:
+        w=int(request.headers['x-width']); h=int(request.headers['x-height']); s=float(request.headers['x-strength'])
+        prompt=bytes.fromhex(request.headers['x-prompt-hex']).decode('utf8'); profile=request.headers['x-profile']
+        mode=request.headers.get('x-output','image')
+        expected=w*h*16*3
+        if min(w,h)<8 or expected>512*1024*1024 or len(prompt)>4096 or not 0<=s<=1 or mode not in ('image','mask'): raise ValueError('Invalid temporal request')
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>expected: raise ValueError('Too many bytes')
+            raw.extend(chunk)
+        if len(raw)!=expected: raise ValueError('Wrong temporal frame length')
+        plan=approved_plan(prompt,profile)
+        if plan['unsupported']: raise ValueError('Unsupported operations: '+', '.join(plan['unsupported']))
+        frames=np.frombuffer(raw,dtype='<f4').reshape(3,h,w,4)
+        out,mask=await run_in_threadpool(repair_center,frames,plan,s)
+        if mode=='mask':
+            out=np.ones_like(out);out[:,:,:3]=mask[:,:,None]
+        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus'})
     except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
