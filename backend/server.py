@@ -5,6 +5,7 @@ import numpy as np
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import Response
 from restore import rule_plan, repair, validate_plan
+from planning import approved_plan, create_draft, approve, profiles
 
 app=FastAPI(title='Universal Restore prototype',version='0.1.0')
 MAX_BYTES=256*1024*1024
@@ -17,6 +18,17 @@ async def plan(request:Request):
     p=await request.json()
     try: return rule_plan(p['prompt'],p['profile'])
     except (KeyError,ValueError,TypeError) as e: raise HTTPException(422,str(e))
+@app.get('/profiles')
+def list_profiles(): return profiles()
+@app.post('/draft')
+async def draft(request:Request):
+    from starlette.concurrency import run_in_threadpool
+    try: return await run_in_threadpool(create_draft, await request.json())
+    except (ValueError,TypeError,KeyError,OSError) as e: raise HTTPException(422,str(e))
+@app.post('/approve')
+async def approve_draft(request:Request):
+    try: return approve(await request.json())
+    except (ValueError,TypeError,KeyError,OSError) as e: raise HTTPException(422,str(e))
 @app.post('/frame')
 async def frame(request:Request):
     global cache_bytes
@@ -31,7 +43,7 @@ async def frame(request:Request):
             raw.extend(chunk)
             if len(raw)>w*h*16: raise ValueError('Too many bytes')
         if len(raw)!=w*h*16: raise ValueError('Wrong frame length')
-        plan=rule_plan(prompt,profile)
+        plan=approved_plan(prompt,profile)
         if plan['unsupported'] and not allow_partial: raise ValueError('Unsupported operations: '+', '.join(plan['unsupported']))
         key=hashlib.sha256(json.dumps([w,h,s,plan,mode],sort_keys=True).encode()+raw).hexdigest()
         with lock:
