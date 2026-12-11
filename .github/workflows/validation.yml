@@ -32,12 +32,20 @@ jobs:
         python: ['3.11', '3.12']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
-          persist-credentials: false
-      - name: Record checked-out revision
-        run: git rev-parse HEAD
+      - name: Fetch SHA-256 repository
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.target_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^(main|v0\.([2-9]|1[012])|v1\.0)$ ]]
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --depth=1 --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout --detach "refs/remotes/origin/$BRANCH"
+          git rev-parse --show-object-format
+          git rev-parse HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -47,12 +55,20 @@ jobs:
   windows-ofx:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
-          persist-credentials: false
-      - name: Record checked-out revision
-        run: git rev-parse HEAD
+      - name: Fetch SHA-256 repository
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.target_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^(main|v0\.([2-9]|1[012])|v1\.0)$ ]]
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --depth=1 --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout --detach "refs/remotes/origin/$BRANCH"
+          git rev-parse --show-object-format
+          git rev-parse HEAD
       - name: Fetch SDK (development; record actual revision)
         shell: pwsh
         run: |

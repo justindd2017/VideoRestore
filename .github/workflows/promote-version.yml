@@ -15,20 +15,22 @@ jobs:
       head: ${{ steps.candidate.outputs.head }}
       tree: ${{ steps.candidate.outputs.tree }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/heads/main
-          fetch-depth: 0
-          persist-credentials: false
       - name: Prepare prospective merge without publishing
         id: candidate
         shell: bash
         env:
           BRANCH: ${{ inputs.branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$BRANCH" =~ ^(v0\.([2-9]|1[012])|v1\.0)$ ]]
-          git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          # This repository uses SHA-256 objects; actions/checkout initializes SHA-1.
+          git_remote() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git_remote fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main" "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout -B main refs/remotes/origin/main
+          test "$(git rev-parse --show-object-format)" = sha256
           base=$(git rev-parse HEAD)
           head=$(git rev-parse "refs/remotes/origin/$BRANCH")
           git config user.name "VideoRestore CI"
@@ -106,21 +108,24 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/heads/main
-          fetch-depth: 0
       - name: Merge the verified tree and delete source branch atomically
         shell: bash
         env:
           BRANCH: ${{ inputs.branch }}
+          GH_TOKEN: ${{ github.token }}
           EXPECT_BASE: ${{ needs.prepare.outputs.base }}
           EXPECT_HEAD: ${{ needs.prepare.outputs.head }}
           EXPECT_TREE: ${{ needs.prepare.outputs.tree }}
         run: |
           set -euo pipefail
           [[ "$BRANCH" =~ ^(v0\.([2-9]|1[012])|v1\.0)$ ]]
-          git fetch --no-tags origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          # This repository uses SHA-256 objects; actions/checkout initializes SHA-1.
+          git_remote() { git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git_remote fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main" "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          git checkout -B main refs/remotes/origin/main
+          test "$(git rev-parse --show-object-format)" = sha256
           [[ "$(git rev-parse HEAD)" == "$EXPECT_BASE" ]]
           [[ "$(git rev-parse "refs/remotes/origin/$BRANCH")" == "$EXPECT_HEAD" ]]
           git config user.name "github-actions[bot]"
@@ -142,5 +147,5 @@ jobs:
           git merge-base --is-ancestor "$EXPECT_HEAD" HEAD
           # Leases reject changes since preparation; atomic push means neither
           # branch deletion nor main update occurs if either ref update fails.
-          git push --atomic --force-with-lease="refs/heads/main:$EXPECT_BASE" --force-with-lease="refs/heads/$BRANCH:$EXPECT_HEAD" origin HEAD:refs/heads/main ":refs/heads/$BRANCH"
+          git_remote push --atomic --force-with-lease="refs/heads/main:$EXPECT_BASE" --force-with-lease="refs/heads/$BRANCH:$EXPECT_HEAD" origin HEAD:refs/heads/main ":refs/heads/$BRANCH"
           echo "Validated, merged and deleted $BRANCH" >> "$GITHUB_STEP_SUMMARY"

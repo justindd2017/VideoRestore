@@ -2,7 +2,7 @@ name: Ordered version promotion
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/ordered-promotion.yml']
+    paths: ['.github/workflows/ordered-promotion.yml', '.github/workflows/promote-version.yml']
   workflow_dispatch:
     inputs:
       start_at:
