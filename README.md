@@ -1,4 +1,4 @@
-# VideoRestore — v0.1 source prototype
+# VideoRestore — v0.2 development
 
 Prompt-driven, local restoration for DaVinci Resolve / Fusion on Windows x64.
 Target workstation: RTX A4500 desktop (20 GB VRAM), 128 GB RAM. Keep Resolve Studio and Neat Video in the workflow. No cloud service is required. **This is source code, not a compiled or host-tested OFX bundle.** Use duplicate test projects and retain original captures.
@@ -43,3 +43,6 @@ Aligned capture merge: `python backend/merge_captures.py merged.npy capture1.npy
 ## Project scope and integration status
 
 See ROADMAP.md for all requested restoration capabilities and the intended next development steps. References are implementation resources, not a claim that those third-party models are bundled or supported yet.
+
+## v0.2 development
+See [reviewed local LLM plans](docs/v0.2.md). This branch adds explicit plan approval, Ollama and LM Studio adapters, and profile suggestions. Previous baseline instructions still apply except the plan token can now be used in the OFX prompt.
