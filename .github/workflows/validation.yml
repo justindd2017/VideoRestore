@@ -1,0 +1,68 @@
+name: VideoRestore validation
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Branch to validate (manual run checks out current branch tip)'
+        required: true
+        default: 'v1.0'
+        type: choice
+        options:
+          - 'v1.0'
+          - 'main'
+          - 'v0.2'
+          - 'v0.3'
+          - 'v0.4'
+          - 'v0.5'
+          - 'v0.6'
+          - 'v0.7'
+          - 'v0.8'
+          - 'v0.9'
+          - 'v0.10'
+          - 'v0.11'
+          - 'v0.12'
+permissions:
+  contents: read
+jobs:
+  python-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
+          persist-credentials: false
+      - name: Record checked-out revision
+        run: git rev-parse HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -r backend/requirements.txt pytest httpx
+      - run: python -m compileall -q backend
+      - run: python -m pytest -q tests
+  windows-ofx:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.target_branch) || '' }}
+          persist-credentials: false
+      - name: Record checked-out revision
+        run: git rev-parse HEAD
+      - name: Fetch SDK (development; record actual revision)
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/AcademySoftwareFoundation/openfx.git sdk
+          git -C sdk rev-parse HEAD
+      - name: Compile OpenFX prototype
+        shell: pwsh
+        run: ./build_ofx.ps1 -OfxSdk ./sdk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoRestore-OFX-development
+          path: dist/
+          if-no-files-found: error
