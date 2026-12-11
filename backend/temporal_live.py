@@ -1,27 +1,82 @@
-"""Three-frame conservative recorded-pixel dust recovery for live OFX."""
+"""Conservative three-frame recorded-pixel recovery with local context checks.
+
+Global alignment alone does not establish correspondence in moving subjects.
+Require two valid recorded samples, agreement, and a matching local surround.
+"""
+import cv2
 import numpy as np
-from restore import validate_plan,repair
-from temporal import validate,cuts,align
+from restore import validate_plan, repair
+from temporal import validate, cuts, align
 from film import dust_candidates
 
-def repair_center(frames,plan,strength):
-    validate(frames);plan=validate_plan(plan)
-    if len(frames)!=3 or not 0<=strength<=1:raise ValueError('Expected three frames and strength 0..1')
-    original=frames[1];out=original.copy();mask=np.zeros(original.shape[:2],bool)
-    if strength==0:return out,mask
-    if 'dust' in plan['operations'] and cuts(frames)==[0,3]:
-        masks=[dust_candidates(f,max_area=5) for f in frames]
-        candidates=masks[1]&(original[:,:,3]>=.999)&np.all((original[:,:,:3]>=0)&(original[:,:,:3]<=1),axis=2)
-        if candidates.any():
-            vals=[];valids=[]
-            for j in (0,2):
-                f=frames[j].copy()
-                f[:,:,3]=(~masks[j] & (f[:,:,3]>=.999) & np.all((f[:,:,:3]>=0)&(f[:,:,:3]<=1),axis=2)).astype(np.float32)
-                y,v=align(original,f)
-                vals.append(y[:,:,:3]);valids.append(v&(y[:,:,3]>=.999))
-            mask=candidates&valids[0]&valids[1]&(np.max(np.abs(vals[0]-vals[1]),axis=2)<=.06)
-            replacement=(vals[0][mask]+vals[1][mask])*.5
-            out[:,:,:3][mask]=(1-strength)*original[:,:,:3][mask]+strength*replacement
+def valid_pixels(frame):
+    return (frame[:,:,3]>=.999)&np.all((frame[:,:,:3]>=0)&(frame[:,:,:3]<=1),axis=2)
+
+def local_context(reference, neighbor, support, *, tolerance=.045, minimum=8):
+    """Mean absolute RGB max-channel difference in a 5x5 valid neighborhood.
+
+    Exclude suspected defect pixels and invalid/occluded samples from the
+    support. A small valid neighborhood is insufficient to assert agreement.
+    """
+    delta=np.max(np.abs(reference[:,:,:3]-neighbor[:,:,:3]),axis=2)
+    weight=support.astype(np.float32)
+    def box(x):
+        return cv2.boxFilter(x,cv2.CV_32F,(5,5),normalize=False,borderType=cv2.BORDER_CONSTANT)
+    count=box(weight)
+    total=box(np.where(support,delta,0).astype(np.float32))
+    return (count>=minimum)&(total<=tolerance*count)
+
+def apply_non_dust(frame,plan,strength):
     remaining=[op for op in plan['operations'] if op!='dust']
-    if remaining:out,_=repair(out,{'profile':plan['profile'],'operations':remaining,'unsupported':[]},strength)
+    if not remaining:return frame.copy()
+    return repair(frame,{'profile':plan['profile'],'operations':remaining,'unsupported':[]},strength)[0]
+
+def repair_center_report(frames,plan,strength):
+    validate(frames);plan=validate_plan(plan)
+    if len(frames)!=3 or min(frames.shape[1:3])<8 or not 0<=strength<=1:
+        raise ValueError('Expected three frames of at least 8x8 and strength 0..1')
+    original=frames[1];out=original.copy();mask=np.zeros(original.shape[:2],bool)
+    report={'status':'not_requested','candidates':0,'valid_neighbors':0,
+            'consensus':0,'context_rejected':0,'accepted':0}
+    if strength==0:
+        report['status']='zero_strength'
+        return out,mask,report
+    if 'dust' in plan['operations']:
+        if cuts(frames)!=[0,3]:
+            report['status']='scene_boundary'
+        else:
+            masks=[dust_candidates(f,max_area=5) for f in frames]
+            valid=valid_pixels(original)
+            candidates=masks[1]&valid
+            report['candidates']=int(np.count_nonzero(candidates))
+            report['status']='no_candidates'
+            if candidates.any():
+                vals=[];valids=[];contexts=[]
+                for j in (0,2):
+                    f=frames[j].copy()
+                    # Validity travels with the image through interpolation;
+                    # require almost entirely valid contributing samples.
+                    f[:,:,3]=(~masks[j] & valid_pixels(f)).astype(np.float32)
+                    y,v=align(original,f)
+                    good=v & valid_pixels(y)
+                    vals.append(y[:,:,:3]);valids.append(good)
+                    contexts.append(local_context(original,y,valid&~masks[1]&good))
+                neighbors=candidates&valids[0]&valids[1]
+                agreement=neighbors&(np.max(np.abs(vals[0]-vals[1]),axis=2)<=.06)
+                mask=agreement&contexts[0]&contexts[1]
+                report['valid_neighbors']=int(np.count_nonzero(neighbors))
+                report['consensus']=int(np.count_nonzero(agreement))
+                report['accepted']=int(np.count_nonzero(mask))
+                report['context_rejected']=report['consensus']-report['accepted']
+                report['status']=('repaired' if mask.any() else
+                                  'neighbors_invalid' if not neighbors.any() else
+                                  'consensus_rejected' if not agreement.any() else
+                                  'local_context_rejected')
+                replacement=(vals[0][mask]+vals[1][mask])*.5
+                out[:,:,:3][mask]=(1-strength)*original[:,:,:3][mask]+strength*replacement
+    out=apply_non_dust(out,plan,strength)
+    return out,mask,report
+
+def repair_center(frames,plan,strength):
+    out,mask,_=repair_center_report(frames,plan,strength)
     return out,mask

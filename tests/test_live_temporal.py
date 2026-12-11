@@ -54,3 +54,40 @@ def test_temporal_diagnostic_logging(caplog):
     assert r.status_code==200
     assert 'VR temporal route=/temporal size=24x24' in caplog.text
     assert 'reason=temporal_active' in caplog.text
+
+def test_context_rejects_moving_local_detail(monkeypatch):
+    import temporal_live
+    # Force perfect global alignment to isolate the local motion rejection.
+    # Neighbors agree at the dust pixel, but not in the surrounding texture.
+    x=source();x[1,10:15,10:15,:3]=.55;x[1,12,12,:3]=.95
+    monkeypatch.setattr(temporal_live,'align',lambda a,b:(b.copy(),np.ones(a.shape[:2],bool)))
+    out,mask,report=temporal_live.repair_center_report(x,rule_plan('Remove dust','super8'),1)
+    assert report['consensus']>=1 and report['context_rejected']>=1
+    assert report['status']=='local_context_rejected'
+    assert not mask[12,12] and np.array_equal(out,x[1])
+
+def test_report_accepts_recorded_sample():
+    from temporal_live import repair_center_report
+    x=source();out,m,r=repair_center_report(x,rule_plan('Remove dust','super8'),.5)
+    assert r['status']=='repaired' and r['accepted']==1
+    assert m[12,12] and np.allclose(out[12,12,:3],.675)
+    assert np.array_equal(out[:,:,3],x[1,:,:,3])
+
+def test_reject_invalid_neighbor(monkeypatch):
+    import temporal_live
+    x=source();x[0,12,12,3]=.2
+    monkeypatch.setattr(temporal_live,'align',lambda a,b:(b.copy(),np.ones(a.shape[:2],bool)))
+    out,m,r=temporal_live.repair_center_report(x,rule_plan('Remove dust','super8'),1)
+    assert not m.any() and r['status']=='neighbors_invalid'
+    assert np.array_equal(out,x[1])
+
+def test_http_temporal_statistics(caplog):
+    import logging
+    x=source();c=TestClient(app)
+    h={'X-Width':'24','X-Height':'24','X-Strength':'1','X-Profile':'super8','X-Prompt-Hex':b'Remove dust'.hex()}
+    with caplog.at_level(logging.INFO,logger='uvicorn.error'):
+        r=c.post('/temporal',headers=h,content=x.tobytes())
+    assert r.status_code==200
+    assert r.headers['X-Temporal-Status']=='repaired'
+    assert r.headers['X-Temporal-Accepted']=='1'
+    assert 'VR temporal result status=repaired' in caplog.text

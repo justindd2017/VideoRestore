@@ -10,7 +10,7 @@ def main():
     p=argparse.ArgumentParser(prog='videorestore');s=p.add_subparsers(dest='command',required=True)
     for name in ('probe','field-report','sync-report','audio-silence'):
         a=s.add_parser(name);a.add_argument('source')
-    a=s.add_parser('batch');a.add_argument('source');a.add_argument('output');a.add_argument('--prompt',required=True);a.add_argument('--profile',required=True);a.add_argument('--strength',type=float,default=.5)
+    a=s.add_parser('batch');a.add_argument('source');a.add_argument('output');a.add_argument('--prompt',required=True);a.add_argument('--profile',required=True);a.add_argument('--strength',type=float,default=.5);a.add_argument('--temporal',action='store_true',help='Use original neighboring frames with conservative temporal dust repair')
     a=s.add_parser('approve-preset');a.add_argument('file');a.add_argument('preset');a.add_argument('--confirm',action='store_true')
     a=s.add_parser('verify-models');a.add_argument('manifest');a.add_argument('root')
     a=s.add_parser('ivtc');a.add_argument('source');a.add_argument('output');a.add_argument('--parity',required=True,choices=['tff','bff'])
@@ -22,7 +22,7 @@ def main():
     elif x.command=='audio-silence':
         rate,a=read_pcm(x.source);r=silence_candidates(a,rate)
     elif x.command=='batch':
-        report=run_sequence(x.source,x.output,x.prompt,x.profile,x.strength);r={'complete':report['complete'],'frames':len(report['frames']),'report':str(pathlib.Path(x.output)/'report.json')}
+        report=run_sequence(x.source,x.output,x.prompt,x.profile,x.strength,temporal=x.temporal);r={'complete':report['complete'],'frames':len(report['frames']),'report':str(pathlib.Path(x.output)/'report.json')}
     elif x.command=='approve-preset':
         plan=json.loads(pathlib.Path(x.file).read_text(encoding='utf8'))[x.preset];strength=plan.pop('strength');r=approve({'plan':plan,'confirm':x.confirm});r['strength']=strength
     elif x.command=='verify-models':r=verify_manifest(x.manifest,x.root)

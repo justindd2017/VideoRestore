@@ -76,7 +76,7 @@ async def frame(request:Request):
 @app.post('/temporal')
 async def temporal_frame(request:Request):
     """Three contiguous full progressive frames: previous, current, next; return current only."""
-    from temporal_live import repair_center
+    from temporal_live import repair_center_report
     from starlette.concurrency import run_in_threadpool
     try:
         w=int(request.headers['x-width']); h=int(request.headers['x-height']); s=float(request.headers['x-strength'])
@@ -93,8 +93,9 @@ async def temporal_frame(request:Request):
         plan=approved_plan(prompt,profile)
         if plan['unsupported']: raise ValueError('Unsupported operations: '+', '.join(plan['unsupported']))
         frames=np.frombuffer(raw,dtype='<f4').reshape(3,h,w,4)
-        out,mask=await run_in_threadpool(repair_center,frames,plan,s)
+        out,mask,report=await run_in_threadpool(repair_center_report,frames,plan,s)
+        logging.getLogger('uvicorn.error').info('VR temporal result status=%s candidates=%d valid_neighbors=%d consensus=%d context_rejected=%d accepted=%d',report['status'],report['candidates'],report['valid_neighbors'],report['consensus'],report['context_rejected'],report['accepted'])
         if mode=='mask':
             out=np.ones_like(out);out[:,:,:3]=mask[:,:,None]
-        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus'})
+        return Response(out.astype('<f4',copy=False).tobytes(),media_type='application/octet-stream',headers={'X-Operations':','.join(plan['operations']),'X-Temporal':'three-frame-dust-consensus','X-Temporal-Status':report['status'],'X-Temporal-Accepted':str(report['accepted'])})
     except (KeyError,ValueError,TypeError,UnicodeError) as e: raise HTTPException(422,str(e))
